@@ -5192,12 +5192,15 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         // deadline gets its present blit now, once; at the deadline present() then only
                         // flips (VideoPresenter::prepareAhead lists what is excluded). The blit of a real
                         // frame used to start 1.7-2 ms late whenever a VFG job held the GPU at its deadline.
+                        // When a paced capture frame is meant to be shown: the virtual camera picks and stamps
+                        // by it. Its blit may be recorded well before (prepareAhead) or after (a late frame).
+                        auto displayDue=[&](const pipeline::BatchFrame& item)->int64_t{return isCapture&&timeline.paced()?timeline.deadline(item.pts100ns):0;};
                         auto prepareAhead=[&](const pipeline::BatchFrame& item,bool generated){
                             if((!isCapture&&!fileGpuHeadroom)||s.prepared==s.next+1||!item.lease)return;
                             s.prepared=s.next+1;
                             presenter->reflexFrame(watch->reflexFrame);
                             presenter->observeHdrCoverage(hdrCoverageObserved_.load());
-                            (void)presenter->prepareAhead(ctx,ring,*graph,item.lease->slot,generated,item.lease->referencesValid,comparisonMode_,comparisonBase_,comparisonSplit_,item.identity,previewView(),item.pts100ns);
+                            (void)presenter->prepareAhead(ctx,ring,*graph,item.lease->slot,generated,item.lease->referencesValid,comparisonMode_,comparisonBase_,comparisonSplit_,item.identity,previewView(),item.pts100ns,displayDue(item));
                         };
                         auto updatePending=[&](LiveStepState*){
                             unsigned left=0;for(unsigned i=s.next;i<batch.batch.count;++i)if(batch.batch.frames[i].kind!=pipeline::FrameKind::Generated||batch.batch.frames[i].validity==pipeline::GenerationValidity::Valid)++left;
@@ -5417,7 +5420,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                             const auto begin=Clock::now();const auto before=presenter->submittedCount();
                             presenter->reflexFrame(watch->reflexFrame);
                             presenter->observeHdrCoverage(hdrCoverageObserved_.load());
-                            if(!presenter->present(ctx,ring,*graph,item.lease->slot,generated,item.lease->referencesValid,comparisonMode_,comparisonBase_,comparisonSplit_,item.identity,previewView(),item.pts100ns))return {State::Failed};
+                            if(!presenter->present(ctx,ring,*graph,item.lease->slot,generated,item.lease->referencesValid,comparisonMode_,comparisonBase_,comparisonSplit_,item.identity,previewView(),item.pts100ns,false,displayDue(item)))return {State::Failed};
                             const auto presentEndHost=host100ns();
                             const double returnDeviation=deviationValid?nowMs()-itemPtsMs:0;
                             item.lease->consumerFence=presenter->consumerFenceValue(ring.lastSignaledValue());const bool didPresent=presenter->submittedCount()>before;s.blit=presenter->blitTiming(ctx.fence());

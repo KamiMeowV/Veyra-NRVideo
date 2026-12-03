@@ -10,6 +10,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cwchar>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +25,16 @@ using Microsoft::WRL::ComPtr;
 constexpr unsigned count=4; // readback slots: 4K at 120 fps keeps about 33 ms of readback in flight
 // The camera module's clock (QueryPerformanceCounter, 100 ns): frame stamps are compared there.
 int64_t clock100ns(){return int64_t(video_queue_now_100ns());}
+// The time frames are picked and stamped by (2026-12-03): when each is meant to be shown
+// (PresentCapture::Frame::due100ns), else when it is recorded. A paced capture frame's blit is
+// often recorded ahead of its deadline (VideoPresenter::prepareAhead), a generated one only
+// once frame generation finishes; by record time a real frame and its generated neighbour can
+// sit a few ms apart, and the grid then keeps one of each pair: half the presented rate.
+// VEYRA_VIRTUALCAM_PICK=present restores picking by record time, for comparison.
+bool pickByDue(){
+    static const bool due=[]{wchar_t value[16]{};return !(GetEnvironmentVariableW(L"VEYRA_VIRTUALCAM_PICK",value,16)&&_wcsicmp(value,L"present")==0);}();
+    return due;
+}
 // Always beside the executable: this folder's setup program is started elevated,
 // so no environment variable may point it elsewhere.
 std::filesystem::path modules(){
@@ -166,16 +177,29 @@ struct VirtualCamera::State {
     CameraGrid grid;uint64_t nextOrder=0,gridEpoch=0; // Engine thread only.
     // Every 10 s the presented rhythm the camera saw, for diagnosis (engine thread only).
     int64_t cadenceStart=0,cadencePrev=0;uint64_t cadencePresented=0,cadenceTaken=0;double cadenceDevSq=0,cadenceDevMax=0;
-    void noteCadence(int64_t now,bool taken,int64_t interval){
+    // Per kind (0 real, 1 generated) seen and taken; frames that had a display time, record time
+    // minus display time (negative: recorded ahead of it) and the display times' own jitter;
+    // frames record() lost to a busy readback group or to no free readback slot.
+    int64_t duePrev=0;uint64_t kindSeen[2]{},kindTaken[2]{},dueSeen=0,busy=0,noSlot=0;double leadSum=0,leadMin=0,leadMax=0,dueDevSq=0;
+    void noteCadence(int64_t now,int64_t due,bool taken,bool generated,int64_t interval){
         if(!cadenceStart)cadenceStart=now;
         if(cadencePrev&&grid.period){const double d=double(now-cadencePrev-grid.period)/1e4;cadenceDevSq+=d*d;cadenceDevMax=std::max(cadenceDevMax,std::abs(d));}
-        cadencePrev=now;++cadencePresented;cadenceTaken+=taken;
+        cadencePrev=now;++cadencePresented;cadenceTaken+=taken;++kindSeen[generated];kindTaken[generated]+=taken;
+        if(due>0){
+            const double lead=double(now-due)/1e4;leadSum+=lead;leadMin=dueSeen?std::min(leadMin,lead):lead;leadMax=dueSeen?std::max(leadMax,lead):lead;++dueSeen;
+            if(duePrev&&grid.period){const double d=double(due-duePrev-grid.period)/1e4;dueDevSq+=d*d;}
+            duePrev=due;
+        }
         if(now-cadenceStart<100000000)return;
         const double seconds=double(now-cadenceStart)/1e7;const auto asked=consumerInterval.load();
-        log::info("virtual-camera",std::format("cadence presented={:.1f}fps taken={:.1f}fps cameraInterval={:.2f}ms consumerFps={} presentJitterRms={:.2f}ms max={:.2f}ms frames={} dropped={}",
+        log::info("virtual-camera",std::format("cadence presented={:.1f}fps taken={:.1f}fps cameraInterval={:.2f}ms consumerFps={} presentJitterRms={:.2f}ms max={:.2f}ms frames={} dropped={}"
+            " pick={} real={}/{} generated={}/{} withDue={} recordVsDueAvg={:.2f}ms recordVsDueMin={:.2f}ms recordVsDueMax={:.2f}ms dueJitterRms={:.2f}ms busy={} noSlot={}",
             double(cadencePresented)/seconds,double(cadenceTaken)/seconds,double(interval)/1e4,asked?(10000000+asked/2)/asked:0,
-            cadencePresented>1?std::sqrt(cadenceDevSq/double(cadencePresented-1)):0.0,cadenceDevMax,frames.load(),dropped.load()));
+            cadencePresented>1?std::sqrt(cadenceDevSq/double(cadencePresented-1)):0.0,cadenceDevMax,frames.load(),dropped.load(),
+            pickByDue()?"due":"present",kindTaken[0],kindSeen[0],kindTaken[1],kindSeen[1],dueSeen,
+            dueSeen?leadSum/double(dueSeen):0.0,leadMin,leadMax,dueSeen>1?std::sqrt(dueDevSq/double(dueSeen-1)):0.0,busy,noSlot));
         cadenceStart=now;cadencePresented=cadenceTaken=0;cadenceDevSq=cadenceDevMax=0;
+        kindSeen[0]=kindSeen[1]=kindTaken[0]=kindTaken[1]=dueSeen=busy=noSlot=0;leadSum=leadMin=leadMax=dueDevSq=0;
     }
     ~State(){if(wake)CloseHandle(wake);if(done)CloseHandle(done);if(gpuDone)CloseHandle(gpuDone);if(ownership)CloseHandle(ownership);if(setupProcess)CloseHandle(setupProcess);}
     void pollSetupLocked(){
@@ -383,8 +407,8 @@ bool VirtualCamera::start(uint32_t rate,std::wstring& error){
     }
     {std::lock_guard text(s.textMutex);s.error.clear();}
     s.ownership=owner;s.installed=true;s.failed=false;s.fps=rate;s.frames=s.dropped=0;s.consumerInterval=0;++s.epoch;s.armed=true;
-    SetEvent(s.wake);log::info("virtual-camera",std::format("enabled fpsCap={} registration={} videoOnly=1",rate,
-        s.systemInstalled.load()?(s.systemOutdated.load()?"machine-outdated+current-user":"machine"):"current-user"));return true;
+    SetEvent(s.wake);log::info("virtual-camera",std::format("enabled fpsCap={} registration={} videoOnly=1 pick={}",rate,
+        s.systemInstalled.load()?(s.systemOutdated.load()?"machine-outdated+current-user":"machine"):"current-user",pickByDue()?"due":"present"));return true;
 }
 void VirtualCamera::stop(){
     auto& s=*state_;
@@ -433,18 +457,19 @@ bool VirtualCamera::record(ID3D12GraphicsCommandList* list,const Frame& frame){
     const unsigned cap=s.fps.load();const uint64_t asked=s.consumerInterval.load();
     int64_t interval=asked?int64_t(asked):10000000/(cap?cap:60);
     if(cap)interval=std::max<int64_t>(interval,10000000/cap);
-    if(const auto epoch=s.epoch.load();s.gridEpoch!=epoch){s.grid.reset();s.gridEpoch=epoch;s.cadenceStart=s.cadencePrev=0;}
-    const int64_t now=clock100ns(),stamp=s.grid.take(now,interval);
+    if(const auto epoch=s.epoch.load();s.gridEpoch!=epoch){s.grid.reset();s.gridEpoch=epoch;s.cadenceStart=s.cadencePrev=s.duePrev=0;}
+    // By when the frame is meant to be shown (pickByDue); the record time when that is unknown.
+    const int64_t now=clock100ns(),at=pickByDue()&&frame.due100ns>0?frame.due100ns:now,stamp=s.grid.take(at,interval);
     s.presentedInterval=s.grid.period;
-    s.noteCadence(now,stamp>=0,interval);
+    s.noteCadence(now,frame.due100ns,stamp>=0,frame.generated,interval);
     // Test only: every frame the camera saw (VEYRA_TEST_VIRTUALCAM_TRACE=<csv file>).
     static FILE* trace=[]{wchar_t path[1024]{};FILE* f=nullptr;
-        if(GetEnvironmentVariableW(L"VEYRA_TEST_VIRTUALCAM_TRACE",path,1024)&&_wfopen_s(&f,path,L"w")==0&&f)std::fputs("now100ns,stamp100ns,interval100ns,generated\n",f);
+        if(GetEnvironmentVariableW(L"VEYRA_TEST_VIRTUALCAM_TRACE",path,1024)&&_wfopen_s(&f,path,L"w")==0&&f)std::fputs("now100ns,stamp100ns,interval100ns,generated,due100ns\n",f);
         return f;}();
-    if(trace)std::fprintf(trace,"%lld,%lld,%lld,%d\n",(long long)now,(long long)stamp,(long long)interval,int(frame.generated));
+    if(trace)std::fprintf(trace,"%lld,%lld,%lld,%d,%lld\n",(long long)now,(long long)stamp,(long long)interval,int(frame.generated),(long long)frame.due100ns);
     if(stamp<0)return false;
     std::unique_lock lock(s.groupMutex,std::try_to_lock);
-    if(!lock){++s.dropped;return false;}
+    if(!lock){++s.dropped;++s.busy;return false;}
     const unsigned targetW=std::max(frame.width,frame.preferredWidth),targetH=std::max(frame.height,frame.preferredHeight);
     if(frame.width<1||frame.height<1||targetW>8192||targetH>8192||uint64_t((targetW+1)&~1u)*((targetH+1)&~1u)>33554432u){
         s.fail(L"虚拟摄像机输出尺寸超出范围（最大8192边长、约3355万像素）");return false;
@@ -453,14 +478,14 @@ bool VirtualCamera::record(ID3D12GraphicsCommandList* list,const Frame& frame){
     if(FAILED(hr)){log::error("virtual-camera",std::format("GetDevice hr=0x{:X}",unsigned(hr)));s.fail(L"虚拟摄像机无法访问显卡");return false;}
     auto group=s.surfaces.load();const auto generation=s.epoch.load();
     if(!group||!group->matches(frame,device.Get(),generation)){
-        if(group&&!group->idle()){++s.dropped;return false;}
+        if(group&&!group->idle()){++s.dropped;++s.busy;return false;}
         auto next=std::make_shared<Surfaces>();
         if(!next->create(device.Get(),frame,generation)){s.fail(L"虚拟摄像机GPU输出初始化失败");return false;}
         s.surfaces.store(next);group=std::move(next);
     }
     unsigned index=count;
     for(unsigned i=0;i<count;++i){int free=0;if(group->buffers[i].state.compare_exchange_strong(free,1)){index=i;break;}}
-    if(index==count){++s.dropped;return false;}
+    if(index==count){++s.dropped;++s.noSlot;return false;}
     s.pendingY=group->states.get(group->y.Get());s.pendingUV=group->states.get(group->uv.Get());
     group->record(list,frame,index);group->buffers[index].timestamp=stamp;group->buffers[index].order=++s.nextOrder;
     s.pending=group;s.pendingIndex=int(index);

@@ -21,6 +21,10 @@ public:
         bool generated=false;
         uint32_t preferredWidth=0,preferredHeight=0; // Canvas hint for the virtual camera.
         bool highQuality=false;
+        // When this frame is meant to be shown (host 100 ns, the video_queue_now_100ns clock),
+        // 0 if unknown. A frame whose blit is prepared ahead of its deadline, or presented
+        // late, is recorded at another moment; the virtual camera picks and stamps by this.
+        int64_t due100ns=0;
     };
     virtual ~PresentCapture()=default;
     virtual bool needsFrame() const {return false;}

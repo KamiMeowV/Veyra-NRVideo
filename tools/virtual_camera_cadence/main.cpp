@@ -10,10 +10,16 @@
 //       <out-prefix>.csv (arrival 100 ns, sample start 100 ns, frame bytes) and
 //       <out-prefix>.rows (Y row `row` of every sample) for the analysis script.
 //   produce <seconds> <presented fps> <width> <height> <jitter us> <delay ms min> <delay ms max>
+//           [<real early ms> <generated late ms> <pick: due|present>]
 //       A synthetic producer on the product's queue and grid (CameraGrid.h):
 //       presents at the given rate with timing jitter, readbacks land after a random
 //       delay, frames are published in order. Each picture holds a bar moving 2 px
-//       per presented frame, so the analysis reads content time from its position.
+//       per presented frame, so the analysis reads content time from its position
+//       (the first 8 bytes of row 0 hold the frame index).
+//       With the last three (2026-12-03): every other frame is generated (2X), a real
+//       frame is recorded `real early` before it is shown (its blit prepared ahead of
+//       the deadline), a generated one `generated late` after; the grid picks by when
+//       each is shown (due, as VirtualCamera does now) or when it is recorded (present).
 #include <windows.h>
 #include <dshow.h>
 #include <wrl/client.h>
@@ -176,7 +182,8 @@ static int consume(const std::wstring& source,unsigned seconds,unsigned fps,unsi
     }
     receiver->Release();return 0;
 }
-static int produce(unsigned seconds,double presented,unsigned width,unsigned height,unsigned jitterUs,double delayMin,double delayMax){
+static int produce(unsigned seconds,double presented,unsigned width,unsigned height,unsigned jitterUs,double delayMin,double delayMax,
+                   double realEarlyMs=0,double generatedLateMs=0,bool byDue=false){
     auto* queue=video_queue_create(width,height,166667);if(!queue)return failure("queue",E_FAIL);
     std::vector<uint8_t> y(size_t(width)*height,32),uv(size_t(width)*height/2,128);
     uint8_t* planes[]={y.data(),uv.data()};uint32_t pitches[]={width,width};
@@ -191,11 +198,17 @@ static int produce(unsigned seconds,double presented,unsigned width,unsigned hei
         LARGE_INTEGER due;due.QuadPart=-LONGLONG(t-now);SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE);WaitForSingleObject(timer,INFINITE);
     };
     auto presentAt=[&](uint64_t n){return start+uint64_t(double(n)*period+jitter(random)*10);};
-    uint64_t present=presentAt(0);
+    // When frame n reaches the camera: real (even) frames early, generated (odd) ones late,
+    // in presentation order. Without the 2X arguments, when it is shown.
+    auto recordAt=[&](uint64_t n,uint64_t shown,uint64_t previous){
+        const int64_t offset=n%2?int64_t(generatedLateMs*10000):-int64_t(realEarlyMs*10000);
+        return std::max<uint64_t>(previous,uint64_t(int64_t(shown)+offset));
+    };
+    uint64_t present=presentAt(0),record=recordAt(0,present,0);
     for(;;){
         const uint64_t nextWrite=pending.empty()?UINT64_MAX:pending.front().due;
         if(present>=end&&pending.empty())break;
-        if(nextWrite<present||present>=end){
+        if(nextWrite<record||present>=end){
             waitUntil(nextWrite);
             const auto p=pending.front();pending.erase(pending.begin());
             const unsigned period2=width-64,bar=unsigned((p.index*2)%period2);
@@ -205,19 +218,20 @@ static int produce(unsigned seconds,double presented,unsigned width,unsigned hei
             if(video_queue_write(queue,planes,pitches,uint64_t(p.stamp)))++written;
             video_queue_heartbeat(queue);continue;
         }
-        waitUntil(present);
+        waitUntil(record);
         const uint64_t asked=video_queue_consumer_interval(queue);
-        const int64_t stamp=grid.take(int64_t(video_queue_now_100ns()),int64_t(asked?asked:166667));
+        const int64_t stamp=grid.take(byDue?int64_t(present):int64_t(video_queue_now_100ns()),int64_t(asked?asked:166667));
         if(stamp>=0){
             ++taken;
             // In order: a readback never lands before the previous one.
             const uint64_t due=std::max(lastWrite,video_queue_now_100ns()+uint64_t(delay(random)*10000));
             lastWrite=due;pending.push_back({due,stamp,index});
         }
-        present=presentAt(++index);
+        present=presentAt(++index);record=recordAt(index,present,record);
     }
-    std::printf("PRODUCED presented=%llu taken=%llu written=%llu fps=%.2f jitterUs=%u delayMs=%.1f..%.1f\n",
-        (unsigned long long)index,(unsigned long long)taken,(unsigned long long)written,presented,jitterUs,delayMin,delayMax);
+    std::printf("PRODUCED presented=%llu taken=%llu written=%llu fps=%.2f jitterUs=%u delayMs=%.1f..%.1f realEarlyMs=%.1f generatedLateMs=%.1f pick=%s\n",
+        (unsigned long long)index,(unsigned long long)taken,(unsigned long long)written,presented,jitterUs,delayMin,delayMax,
+        realEarlyMs,generatedLateMs,byDue?"due":"present");
     Sleep(1500);video_queue_close(queue);if(timer)CloseHandle(timer);return 0;
 }
 int wmain(int argc,wchar_t** argv){
@@ -227,8 +241,11 @@ int wmain(int argc,wchar_t** argv){
         result=consume(argv[2],unsigned(_wtoi(argv[3])),unsigned(_wtoi(argv[4])),unsigned(_wtoi(argv[5])),unsigned(_wtoi(argv[6])),unsigned(_wtoi(argv[7])),argv[8]);
     else if(argc==9&&std::wstring(argv[1])==L"produce")
         result=produce(unsigned(_wtoi(argv[2])),_wtof(argv[3]),unsigned(_wtoi(argv[4])),unsigned(_wtoi(argv[5])),unsigned(_wtoi(argv[6])),_wtof(argv[7]),_wtof(argv[8]));
+    else if(argc==12&&std::wstring(argv[1])==L"produce")
+        result=produce(unsigned(_wtoi(argv[2])),_wtof(argv[3]),unsigned(_wtoi(argv[4])),unsigned(_wtoi(argv[5])),unsigned(_wtoi(argv[6])),_wtof(argv[7]),_wtof(argv[8]),
+                       _wtof(argv[9]),_wtof(argv[10]),std::wstring(argv[11])==L"due");
     else if(argc==3&&std::wstring(argv[1])==L"reopen-paused")
         result=consume(argv[2],0,60,640,360,0,L"",true);
-    else std::fprintf(stderr,"usage: consume <dll|registered> <seconds> <fps> <width> <height> <row> <out-prefix> | produce <seconds> <fps> <width> <height> <jitter us> <delay ms min> <delay ms max> | reopen-paused <dll>\n");
+    else std::fprintf(stderr,"usage: consume <dll|registered> <seconds> <fps> <width> <height> <row> <out-prefix> | produce <seconds> <fps> <width> <height> <jitter us> <delay ms min> <delay ms max> [<real early ms> <generated late ms> <due|present>] | reopen-paused <dll>\n");
     CoUninitialize();return result;
 }
