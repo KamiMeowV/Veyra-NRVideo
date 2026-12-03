@@ -393,20 +393,26 @@ def missing_features(build):
 
 
 def license_files(added, stage):
-    """(notice file name, source) for each DLL added to the patch."""
+    """(notice file name, source file or None, text when there is no file) for each DLL added to the patch."""
     out = []
     for path in added:
         name = path.name.lower()
         if name in ('dovi.dll', 'libdovi.dll', 'dolby_vision.dll'):
             source = stage / 'licenses' / 'LIBDOVI-LICENSE.txt'
-            out.append(('libdovi-LICENSE.txt', source if source.is_file() else None))
+            out.append(('libdovi-LICENSE.txt', source if source.is_file() else None,
+                        f'{path.name}: libdovi (https://github.com/quietvoid/dovi_tool), MIT License.\n'))
             continue
         source = None
         for root in (path.parent, path.parent.parent):
             source = next((root / item for item in ('LICENSE.txt', 'license.txt', 'LICENSE', 'COPYING') if (root / item).is_file()), None)
             if source:
                 break
-        out.append((f'{path.stem}-LICENSE.txt', source))
+        if name.startswith(('libcrypto', 'libssl')):
+            text = (f'{path.name}: OpenSSL 3 (https://www.openssl.org), licensed under the Apache License 2.0 '
+                    '(https://www.apache.org/licenses/LICENSE-2.0).\n')
+        else:
+            text = f'{path.name}: see the project it comes from for its license.\n'
+        out.append((f'{path.stem}-LICENSE.txt', source, text))
     return out
 
 
@@ -539,12 +545,12 @@ def patch(args):
     notices = license_files(added, stage)
     if notices:
         (folder / 'licenses').mkdir()
-    for notice, source in notices:
+    for notice, source, text in notices:
         if source:
             shutil.copy2(source, folder / 'licenses' / notice)
         else:
-            (folder / 'licenses' / notice).write_text('See the project this DLL comes from for its license.\n', encoding='utf-8')
-    checks['notices'] = [{'file': notice, 'from': str(source) if source else None} for notice, source in notices]
+            (folder / 'licenses' / notice).write_text(text, encoding='utf-8')
+    checks['notices'] = [{'file': notice, 'from': str(source) if source else None} for notice, source, _ in notices]
     # The install script, on copies of the official layouts (portable package, installer).
     added_names = [dll.name for dll in added]
     checks['script'] = {'portable': try_script(files / 'vcam-test.ps1', official_root, official_app, official_sha, test_sha,
@@ -636,7 +642,8 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
         if row.get('skipped'):
             lines.append(f'- 摄像头节奏模拟：跳过（{row["skipped"]}）')
         else:
-            lines.append(f'- 摄像头节奏模拟「{row["case"]}」：消费端 {row.get("fps")} 帧/秒，帧序号步长 {row.get("steps")}，'
+            steps = '、'.join(f'{step}（{count} 次）' for step, count in sorted((row.get('steps') or {}).items(), key=lambda kv: int(kv[0])))
+            lines.append(f'- 摄像头节奏模拟「{row["case"]}」：读到 {row.get("fps")} 帧/秒，相邻两次读到的帧号相差 {steps or "?"}，'
                          f'{"符合预期" if row.get("ok") else "不符合预期"}'
                          f'{"（编译机计时不稳，只作参考）" if row.get("informational") else ""}')
     lines += [
@@ -656,7 +663,9 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
         f'- `{archive.name}` 的 SHA-256 见 `SHA256SUMS.txt`。',
         f'- 测试版主程序 SHA-256 `{test_sha}`；替换前核对官方主程序：便携版 `{official_sha}`'
         + (f'，安装版 `{os.environ.get("OFFICIAL_SETUP_EXE_SHA256")}`。' if os.environ.get('OFFICIAL_SETUP_EXE_SHA256') else '（安装版的没能在编译机上核对）。'),
-        *([f'- 补丁带上的库：' + '；'.join(f'`{item["name"]}` {item["version"] or ""} SHA-256 `{item["sha256"]}`' for item in imports['addedToPatch'])
+        *([f'- 补丁带上的库：' + '；'.join(f'`{item["name"]}`'
+                                          + (f' {item["version"]}' if item['version'] not in ('', '0.0.0.0') else '')
+                                          + f' SHA-256 `{item["sha256"]}`' for item in imports['addedToPatch'])
            + '。各自的许可证在 `licenses` 文件夹。'] if added else []),
         f'- 源码：[{args.repo}@{commit[:10]}](https://github.com/{args.repo}/tree/{commit})，许可证 GPL-3.0（`LICENSE.txt`）。'
         f'编译：[Actions 运行 {args.run}](https://github.com/{args.repo}/actions/runs/{os.environ.get("GITHUB_RUN_ID", "")})。',
@@ -666,6 +675,12 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
 
 
 def main():
+    # The runner's console code page cannot print the notes (Chinese); the log is UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError):
+            pass
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('official')
