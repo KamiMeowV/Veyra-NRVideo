@@ -69,7 +69,14 @@ function Get-AppDir([string]$rootDir) {
     }
     return $null
 }
-function Get-Sha([string]$file) { return (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+# .NET rather than Get-FileHash: Windows PowerShell started from PowerShell 7 inherits its
+# module path and cannot load the Get-FileHash it would autoload.
+function Get-Sha([string]$file) {
+    $stream = [IO.File]::OpenRead($file)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+    finally { $hasher.Dispose(); $stream.Dispose() }
+}
 function Wait-Closed([string]$rootDir) {
     while ($true) {
         $running = @(Get-Process -Name 'veyra_qml_ui', 'Veyra' -ErrorAction SilentlyContinue | Where-Object {

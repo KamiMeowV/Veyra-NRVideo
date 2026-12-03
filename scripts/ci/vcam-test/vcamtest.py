@@ -422,21 +422,38 @@ def file_version(path):
     return tuple(int(part) for part in result.stdout.strip().split('.')) if result.returncode == 0 and result.stdout.strip() else ()
 
 
-def start_for(seconds, program):
-    """Start a program on this runner (no GPU): does it load and keep running?"""
-    process = subprocess.Popen([str(program)], cwd=str(program.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.time() + seconds
-    while time.time() < deadline and process.poll() is None:
-        time.sleep(0.5)
-    code = process.poll()
-    if code is None:
-        subprocess.run(['taskkill', '/T', '/F', '/PID', str(process.pid)], capture_output=True)
-        process.wait(timeout=30)
-        return {'running': True, 'after': seconds}
-    return {'running': False, 'exitCode': f'0x{code & 0xFFFFFFFF:08X}'}
+def user_env():
+    """The environment of a double-clicked .cmd: without the module path of the PowerShell 7
+    this step runs in (Windows PowerShell would try to load PowerShell 7's modules)."""
+    return {key: value for key, value in os.environ.items() if key.upper() != 'PSMODULEPATH'}
 
 
-LOADER_FAILURES = {'0xC0000135', '0xC0000139', '0xC000007B', '0xC0000142'}
+def kill_veyra():
+    for image in ('veyra_qml_ui.exe', 'Veyra.exe'):
+        subprocess.run(['taskkill', '/F', '/T', '/IM', image], capture_output=True)
+    time.sleep(3)  # let Windows release the program's files
+
+
+def program_paths():
+    command = 'Get-Process -Name veyra_qml_ui -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }'
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-Command', command], capture_output=True, text=True,
+                            errors='replace', env=user_env(), timeout=60)
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def launch_for(seconds, root, app):
+    """Start Veyra.exe in `root` as a user does (the launcher starts versions/<current>/veyra_qml_ui.exe);
+    after `seconds`, is the program in `app` running? This runner has no GPU."""
+    kill_veyra()
+    launcher = subprocess.Popen([str(root / 'Veyra.exe')], cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(seconds)
+    want = os.path.normcase(os.path.abspath(app / PROGRAM))
+    paths = program_paths()
+    code = launcher.poll()
+    kill_veyra()
+    return {'programRunning': any(os.path.normcase(os.path.abspath(path)) == want for path in paths),
+            'launcher': 'running' if code is None else f'exited 0x{code & 0xFFFFFFFF:08X}', 'after': seconds,
+            'programsSeen': paths}
 
 
 def cmd_wrapper(action):
@@ -444,15 +461,16 @@ def cmd_wrapper(action):
             f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0files\\vcam-test.ps1" -Action {action}\r\n')
 
 
-def run_script(script, action, root):
+def run_script(script, action, root, env=None):
     result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script),
                              '-Action', action, '-Root', str(root), '-Unattended'], capture_output=True, text=True,
-                            encoding='utf-8', errors='replace', timeout=120)
+                            encoding='utf-8', errors='replace', timeout=120, env=env if env is not None else user_env())
     return result.returncode, (result.stdout + result.stderr).strip()
 
 
-def try_script(script, root, folder, original_sha, test_sha, runtime, added):
-    """Install, install again, restore on a copy of an official layout."""
+def try_script(script, root, folder, original_sha, test_sha, runtime, added, env=None, between=None):
+    """Install, install again, restore on a copy of an official layout (its launcher, state files and
+    program). `between(layout, app)` runs while the test program is in place."""
     layout = Path(os.environ.get('RUNNER_TEMP', str(root.parent))) / 'vcam-layout'
     shutil.rmtree(layout, ignore_errors=True)
     relative = folder.relative_to(root)
@@ -464,24 +482,36 @@ def try_script(script, root, folder, original_sha, test_sha, runtime, added):
     for dll in runtime:
         if (folder / dll.name).is_file():
             shutil.copy2(folder / dll.name, layout / relative / dll.name)
-    installed = layout / relative / PROGRAM
+    return run_sequence(script, layout, layout / relative, original_sha, test_sha, added, env, between)
+
+
+def run_sequence(script, layout, app, original_sha, test_sha, added, env=None, between=None):
+    installed = app / PROGRAM
     steps, texts = [], []
-    code, text = run_script(script, 'install', layout)
+    code, text = run_script(script, 'install', layout, env)
     texts.append(text)
     steps.append({'action': 'install', 'exit': code, 'testProgramInPlace': sha256(installed) == test_sha,
                   'backup': (layout / 'vcam-test-backup' / PROGRAM).is_file(),
-                  'addedInPlace': all((layout / relative / name).is_file() for name in added)})
-    code, text = run_script(script, 'install', layout)
+                  'addedInPlace': all((app / name).is_file() for name in added)})
+    code, text = run_script(script, 'install', layout, env)
     texts.append(text)
     steps.append({'action': 'install again', 'exit': code, 'unchanged': sha256(installed) == test_sha})
-    code, text = run_script(script, 'restore', layout)
+    if between:
+        steps.append({'action': 'start', **between(layout, app)})
+    code, text = run_script(script, 'restore', layout, env)
     texts.append(text)
     steps.append({'action': 'restore', 'exit': code, 'officialBack': sha256(installed) == original_sha,
                   'backupRemoved': not (layout / 'vcam-test-backup').exists(),
-                  'addedRemoved': not any((layout / relative / name).exists() for name in added)})
+                  'addedRemoved': not any((app / name).exists() for name in added)})
     print(*texts, sep='\n')
-    shutil.rmtree(layout, ignore_errors=True)
     return steps
+
+
+def sequence_ok(steps):
+    install, again, restore = steps[0], steps[1], steps[-1]
+    return (install['exit'] == 0 and install['testProgramInPlace'] and install['backup'] and install['addedInPlace']
+            and again['exit'] == 0 and again['unchanged'] and restore['exit'] == 0 and restore['officialBack']
+            and restore['backupRemoved'] and restore['addedRemoved'])
 
 
 def patch(args):
@@ -509,21 +539,6 @@ def patch(args):
     checks['runtime'] = {'buildRedist': '.'.join(map(str, built_with)), 'officialPackage': '.'.join(map(str, shipped)),
                          'includedInPatch': [p.name for p in runtime]}
     print('runtime:', checks['runtime'])
-    # Start both programs on this runner (no GPU): the test one must load like the official one.
-    trial = Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'vcam-start'
-    shutil.rmtree(trial, ignore_errors=True)
-    shutil.copytree(official_app, trial / 'app')
-    shutil.copy2(ours, trial / 'app' / PROGRAM)
-    for dll in runtime + added:
-        shutil.copy2(dll, trial / 'app' / dll.name)
-    checks['start'] = {'official': start_for(25, theirs), 'test': start_for(25, trial / 'app' / PROGRAM)}
-    print('start:', checks['start'])
-    shutil.rmtree(trial, ignore_errors=True)
-    # A DLL missing on this runner (no NVIDIA driver) stops both the same way; only a
-    # failure the official program does not have counts.
-    if (checks['start']['test'].get('exitCode') in LOADER_FAILURES
-            and checks['start']['official'].get('exitCode') != checks['start']['test'].get('exitCode')):
-        raise SystemExit('the test program does not load beside the official files')
     # The patch.
     build = f'test{args.run}'
     name = f'Veyra-2.2.3-vcam-{build}'
@@ -551,21 +566,38 @@ def patch(args):
         else:
             (folder / 'licenses' / notice).write_text(text, encoding='utf-8')
     checks['notices'] = [{'file': notice, 'from': str(source) if source else None} for notice, source, _ in notices]
-    # The install script, on copies of the official layouts (portable package, installer).
+    # Veyra as a user starts it, in a full copy of the official package: Veyra.exe (the launcher)
+    # starts versions\2.2.3\veyra_qml_ui.exe. First as shipped, then with the patch put in and
+    # taken out again by its own script (started like a double-clicked .cmd).
     added_names = [dll.name for dll in added]
-    checks['script'] = {'portable': try_script(files / 'vcam-test.ps1', official_root, official_app, official_sha, test_sha,
-                                               runtime, added_names)}
+    trial = Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'vcam-start' / official_root.name
+    shutil.rmtree(trial.parent, ignore_errors=True)
+    shutil.copytree(official_root, trial)
+    trial_app = trial / official_app.relative_to(official_root)
+    checks['start'] = {'official': launch_for(25, trial, trial_app)}
+    full = run_sequence(files / 'vcam-test.ps1', trial, trial_app, official_sha, test_sha, added_names,
+                        between=lambda layout, app: launch_for(25, layout, app))
+    checks['start']['test'] = full[2]
+    checks['script'] = {'full portable package': full}
+    print('start:', checks['start'])
+    shutil.rmtree(trial.parent, ignore_errors=True)
+    # The same script on the installed layout, and on the portable one started from PowerShell 7.
     setup_root = Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'official' / 'setup-install'
     if os.environ.get('OFFICIAL_SETUP_EXE_SHA256') and is_root(setup_root):
         checks['script']['installer'] = try_script(files / 'vcam-test.ps1', setup_root, app_dir(setup_root)[0],
                                                    os.environ['OFFICIAL_SETUP_EXE_SHA256'], test_sha, runtime, added_names)
+    checks['script']['portable, from PowerShell 7'] = try_script(files / 'vcam-test.ps1', official_root, official_app,
+                                                                official_sha, test_sha, runtime, added_names,
+                                                                env=dict(os.environ))
+    shutil.rmtree(Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'vcam-layout', ignore_errors=True)
     print('script:', checks['script'])
     for layout_name, steps in checks['script'].items():
-        good = (steps[0]['exit'] == 0 and steps[0]['testProgramInPlace'] and steps[0]['backup'] and steps[0]['addedInPlace']
-                and steps[1]['exit'] == 0 and steps[1]['unchanged'] and steps[2]['exit'] == 0 and steps[2]['officialBack']
-                and steps[2]['backupRemoved'] and steps[2]['addedRemoved'])
-        if not good:
-            raise SystemExit(f'the install script did not install and restore cleanly ({layout_name} layout)')
+        if not sequence_ok(steps):
+            raise SystemExit(f'the install script did not install and restore cleanly ({layout_name})')
+    # A program that does not come up where the official one does (a DLL or function the
+    # official files lack, a crash at start): no patch.
+    if checks['start']['official']['programRunning'] and not checks['start']['test']['programRunning']:
+        raise SystemExit('Veyra.exe does not keep the test program running where it keeps the official one')
     # Archive, checksums, notes.
     archive = out / f'{name}.zip'
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as stream:
@@ -594,7 +626,9 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
     missing = [item['label'] for item in checks.get('missingFeatures', [])]
     vfg = not any(item['feature'] == 'NVIDIA VFG' for item in checks.get('missingFeatures', []))
     def started(item):
-        return f'运行 {item["after"]} 秒后仍在运行' if item.get('running') else f'退出，代码 {item.get("exitCode")}'
+        if item.get('programRunning'):
+            return f'{item["after"]} 秒后主程序在运行'
+        return f'{item.get("after")} 秒后主程序没在运行（启动器 {item.get("launcher")}）'
     lines = [
         f'# Veyra 2.2.3 虚拟摄像头测试版 {build}（非官方）',
         '',
@@ -652,8 +686,10 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
         + f'只有测试版用到的 DLL：{imports["onlyTestProgram"] or "无"}，只有官方版用到的：{imports["onlyOfficialProgram"] or "无"}。',
         f'- C++ 运行库：编译用 {checks["runtime"]["buildRedist"]}，官方包 {checks["runtime"]["officialPackage"]}，'
         f'{"补丁里带上了新的运行库" if checks["runtime"]["includedInPatch"] else "补丁里不用带运行库"}。',
-        f'- 在编译机上启动（没有显卡）：官方版{started(start["official"])}，测试版{started(start["test"])}。',
-        f'- 替换脚本在官方{"便携版和安装版" if "installer" in checks["script"] else "便携版"}的目录结构上试过：替换、再替换一次（不重复）、还原'
+        f'- 在编译机上像平常一样从 `Veyra.exe` 启动（官方 2.2.3 便携包的完整副本，编译机没有显卡）：官方版，{started(start["official"])}；'
+        f'用补丁的脚本换上测试版，{started(start["test"])}。',
+        f'- 替换脚本在官方便携版（完整的包）{"、安装版" if "installer" in checks["script"] else ""}的目录结构上，'
+        '像双击 .cmd 那样运行，也在 PowerShell 7 里运行过：替换、再替换一次（不重复）、还原'
         + ('（带上的库也一起删掉）' if added else '') + '，都正确。',
         '',
         '编译机上没有显卡、采集卡和直播软件，实际效果要在你的电脑上看。',
