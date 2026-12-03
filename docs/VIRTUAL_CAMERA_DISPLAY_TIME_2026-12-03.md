@@ -4,7 +4,7 @@
 
 ## 原因
 
-`VirtualCamera::record()` 在呈现命令录制时被调用，用当时的时钟（`clock100ns()`）交给 `CameraGrid::take()` 挑帧，并以网格点作为时间戳。2.2.2 起（deep-perf 2026-11-30 的 P1），采集帧 GPU 就绪而尚未到期时，`EngineController` 会先调用 `VideoPresenter::prepareAhead()` 录制呈现 blit，到期时只翻转；虚拟摄像机的录制也就发生在 prepareAhead 那一刻。于是：
+`VirtualCamera::record()` 在呈现命令录制时被调用，用当时的时钟（`clock100ns()`）交给 `CameraGrid::take()` 挑帧，并以网格点作为时间戳。2.2.3 起（deep-perf 2026-11-30 的 P1；2.2.2 没有这一步，那里只有补帧晚到这一种情况），采集帧 GPU 就绪而尚未到期时，`EngineController` 会先调用 `VideoPresenter::prepareAhead()` 录制呈现 blit，到期时只翻转；虚拟摄像机的录制也就发生在 prepareAhead 那一刻。于是：
 
 - 真实帧通常很早就绪，提前若干毫秒被"录制"；
 - 补出的帧要等 VFG 完成，接近或晚于自己的期限才被录制（允许晚到约 10.5 ms）。
