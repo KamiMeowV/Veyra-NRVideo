@@ -32,6 +32,7 @@ from pathlib import Path
 
 RELEASE = 'https://github.com/Likely7/Veyra-NRVideo/releases/download/v2.2.3/'
 PACKAGE = 'Veyra-2.2.3-NVIDIA-win64-portable.zip'
+SETUP = 'Veyra-2.2.3-NVIDIA-win64-setup.exe'
 PROGRAM = 'veyra_qml_ui.exe'
 
 
@@ -76,8 +77,8 @@ def find_root(top):
 def official(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    sums_path, package_path = out / 'SHA256SUMS.txt', out / PACKAGE
-    for name, path in (('SHA256SUMS.txt', sums_path), (PACKAGE, package_path)):
+    sums_path, package_path, setup_path = out / 'SHA256SUMS.txt', out / PACKAGE, out / SETUP
+    for name, path in (('SHA256SUMS.txt', sums_path), (PACKAGE, package_path), (SETUP, setup_path)):
         for attempt in range(4):
             try:
                 urllib.request.urlretrieve(RELEASE + name, path)
@@ -87,14 +88,15 @@ def official(args):
                     raise
                 print(f'retry {name}: {error}')
                 time.sleep(5 * (attempt + 1))
-    expected = None
+    expected = {}
     for line in sums_path.read_text(encoding='utf-8-sig').splitlines():
         parts = line.strip().split()
-        if len(parts) >= 2 and parts[-1].lstrip('*') == PACKAGE:
-            expected = parts[0].lower()
-    actual = sha256(package_path)
-    if expected != actual:
-        raise RuntimeError(f'{PACKAGE}: SHA-256 {actual}, official SHA256SUMS.txt says {expected}')
+        if len(parts) >= 2:
+            expected[parts[-1].lstrip('*')] = parts[0].lower()
+    for name, path in ((PACKAGE, package_path), (SETUP, setup_path)):
+        if expected.get(name) != sha256(path):
+            raise RuntimeError(f'{name}: SHA-256 {sha256(path)}, official SHA256SUMS.txt says {expected.get(name)}')
+    actual = expected[PACKAGE]
     print(f'{PACKAGE} {package_path.stat().st_size} bytes, SHA-256 {actual} (matches the official SHA256SUMS.txt)')
     extracted = out / 'pkg'
     with zipfile.ZipFile(package_path) as archive:
@@ -116,6 +118,28 @@ def official(args):
     set_env('OFFICIAL_UPDATE_KEY', key)
     set_env('OFFICIAL_EXE_SHA256', sha256(folder / PROGRAM))
     set_env('OFFICIAL_PACKAGE_SHA256', actual)
+    # The installer's program: a per-user silent install on this runner.
+    set_env('OFFICIAL_SETUP_EXE_SHA256', setup_program(setup_path, out / 'setup-install'))
+
+
+def setup_program(setup, folder):
+    shutil.rmtree(folder, ignore_errors=True)
+    try:
+        result = subprocess.run([str(setup), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/NOICONS',
+                                 f'/DIR={folder}', f'/LOG={folder.parent / "setup-install.log"}'], timeout=600)
+        print(f'{SETUP} silent install: exit {result.returncode}')
+    except subprocess.TimeoutExpired:
+        print(f'{SETUP} silent install timed out')
+    subprocess.run(['taskkill', '/F', '/IM', 'veyra_qml_ui.exe'], capture_output=True)
+    subprocess.run(['taskkill', '/F', '/IM', 'Veyra.exe'], capture_output=True)
+    try:
+        program = app_dir(folder)[0] / PROGRAM
+        value = sha256(program)
+        print(f'installer program {program}: {value}')
+        return value
+    except (OSError, RuntimeError) as error:
+        print(f'installer program not found: {error}')
+        return ''
 
 
 # --------------------------------------------------------------------------- grid
@@ -303,6 +327,37 @@ def run_script(script, action, root):
     return result.returncode, (result.stdout + result.stderr).strip()
 
 
+def try_script(script, root, folder, original_sha, test_sha, runtime):
+    """Install, install again, restore on a copy of an official layout."""
+    layout = Path(os.environ.get('RUNNER_TEMP', str(root.parent))) / 'vcam-layout'
+    shutil.rmtree(layout, ignore_errors=True)
+    relative = folder.relative_to(root)
+    layout.mkdir(parents=True)
+    for item in ('Veyra.exe', 'portable-package.txt', 'current-version.txt'):
+        shutil.copy2(root / item, layout / item)
+    (layout / relative).mkdir(parents=True)
+    shutil.copy2(folder / PROGRAM, layout / relative / PROGRAM)
+    for dll in runtime:
+        if (folder / dll.name).is_file():
+            shutil.copy2(folder / dll.name, layout / relative / dll.name)
+    installed = layout / relative / PROGRAM
+    steps, texts = [], []
+    code, text = run_script(script, 'install', layout)
+    texts.append(text)
+    steps.append({'action': 'install', 'exit': code, 'testProgramInPlace': sha256(installed) == test_sha,
+                  'backup': (layout / 'vcam-test-backup' / PROGRAM).is_file()})
+    code, text = run_script(script, 'install', layout)
+    texts.append(text)
+    steps.append({'action': 'install again', 'exit': code, 'unchanged': sha256(installed) == test_sha})
+    code, text = run_script(script, 'restore', layout)
+    texts.append(text)
+    steps.append({'action': 'restore', 'exit': code, 'officialBack': sha256(installed) == original_sha,
+                  'backupRemoved': not (layout / 'vcam-test-backup').exists()})
+    print(*texts, sep='\n')
+    shutil.rmtree(layout, ignore_errors=True)
+    return steps
+
+
 def patch(args):
     stage, official_app, official_root = Path(args.stage), Path(args.official_app), Path(args.official_root)
     ours, theirs = stage / PROGRAM, official_app / PROGRAM
@@ -350,41 +405,25 @@ def patch(args):
         shutil.copy2(dll, files / dll.name)
     test_sha, official_sha = sha256(ours), sha256(theirs)
     script = Path(__file__).with_name('vcam-test.ps1').read_text(encoding='utf-8-sig')
-    script = script.replace('@OFFICIAL_SHA@', official_sha).replace('@TEST_SHA@', test_sha).replace('@BUILD@', build)
+    setup_sha = os.environ.get('OFFICIAL_SETUP_EXE_SHA256', '')
+    script = (script.replace('@OFFICIAL_SHA@', official_sha).replace('@OFFICIAL_SETUP_SHA@', setup_sha)
+              .replace('@TEST_SHA@', test_sha).replace('@BUILD@', build))
     (files / 'vcam-test.ps1').write_text(script, encoding='utf-8-sig')
     for label, action in (('替换为测试版', 'install'), ('还原官方版', 'restore'), ('旧做法对照启动', 'compare')):
         (folder / f'{label}.cmd').write_bytes(cmd_wrapper(action).encode('ascii'))
     shutil.copy2(Path(args.repo_root) / 'LICENSE', folder / 'LICENSE.txt')
-    # The install script, on a copy of the official layout.
-    layout = Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'vcam-layout'
-    shutil.rmtree(layout, ignore_errors=True)
-    relative = official_app.relative_to(official_root)
-    for item in ('Veyra.exe', 'portable-package.txt', 'current-version.txt'):
-        (layout / item).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(official_root / item, layout / item)
-    (layout / relative).mkdir(parents=True)
-    shutil.copy2(theirs, layout / relative / PROGRAM)
-    for dll in runtime:
-        if (official_app / dll.name).is_file():
-            shutil.copy2(official_app / dll.name, layout / relative / dll.name)
-    installed = layout / relative / PROGRAM
-    steps = []
-    code, text = run_script(files / 'vcam-test.ps1', 'install', layout)
-    steps.append({'action': 'install', 'exit': code, 'testProgramInPlace': sha256(installed) == test_sha,
-                  'backup': (layout / 'vcam-test-backup' / PROGRAM).is_file()})
-    code2, text2 = run_script(files / 'vcam-test.ps1', 'install', layout)
-    steps.append({'action': 'install again', 'exit': code2, 'unchanged': sha256(installed) == test_sha})
-    code3, text3 = run_script(files / 'vcam-test.ps1', 'restore', layout)
-    steps.append({'action': 'restore', 'exit': code3, 'officialBack': sha256(installed) == official_sha,
-                  'backupRemoved': not (layout / 'vcam-test-backup').exists()})
-    print(text, text2, text3, sep='\n')
-    checks['script'] = steps
-    print('script:', steps)
-    shutil.rmtree(layout, ignore_errors=True)
-    good = (steps[0]['exit'] == 0 and steps[0]['testProgramInPlace'] and steps[0]['backup'] and steps[1]['exit'] == 0
-            and steps[1]['unchanged'] and steps[2]['exit'] == 0 and steps[2]['officialBack'] and steps[2]['backupRemoved'])
-    if not good:
-        raise SystemExit('the install script did not install and restore cleanly')
+    # The install script, on copies of the official layouts (portable package, installer).
+    checks['script'] = {'portable': try_script(files / 'vcam-test.ps1', official_root, official_app, official_sha, test_sha, runtime)}
+    setup_root = Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'official' / 'setup-install'
+    if os.environ.get('OFFICIAL_SETUP_EXE_SHA256') and is_root(setup_root):
+        checks['script']['installer'] = try_script(files / 'vcam-test.ps1', setup_root, app_dir(setup_root)[0],
+                                                   os.environ['OFFICIAL_SETUP_EXE_SHA256'], test_sha, runtime)
+    print('script:', checks['script'])
+    for layout_name, steps in checks['script'].items():
+        good = (steps[0]['exit'] == 0 and steps[0]['testProgramInPlace'] and steps[0]['backup'] and steps[1]['exit'] == 0
+                and steps[1]['unchanged'] and steps[2]['exit'] == 0 and steps[2]['officialBack'] and steps[2]['backupRemoved'])
+        if not good:
+            raise SystemExit(f'the install script did not install and restore cleanly ({layout_name} layout)')
     # Archive, checksums, notes.
     archive = out / f'{name}.zip'
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as stream:
@@ -452,14 +491,15 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
         f'- C++ 运行库：编译用 {checks["runtime"]["buildRedist"]}，官方包 {checks["runtime"]["officialPackage"]}，'
         f'{"补丁里带上了新的运行库" if checks["runtime"]["includedInPatch"] else "补丁里不用带运行库"}。',
         f'- 在编译机上启动（没有显卡）：官方版{started(start["official"])}，测试版{started(start["test"])}。',
-        '- 替换脚本在官方包的目录结构上试过：替换、再替换一次（不重复）、还原，都正确。',
+        f'- 替换脚本在官方{"便携版和安装版" if "installer" in checks["script"] else "便携版"}的目录结构上试过：替换、再替换一次（不重复）、还原，都正确。',
         '',
         '编译机上没有显卡、采集卡和直播软件，实际效果要在你的电脑上看。',
         '',
         '## 校验和来源',
         '',
         f'- `{archive.name}` 的 SHA-256 见 `SHA256SUMS.txt`。',
-        f'- 测试版主程序 SHA-256 `{test_sha}`；替换前核对的官方主程序 SHA-256 `{official_sha}`。',
+        f'- 测试版主程序 SHA-256 `{test_sha}`；替换前核对官方主程序：便携版 `{official_sha}`'
+        + (f'，安装版 `{os.environ.get("OFFICIAL_SETUP_EXE_SHA256")}`。' if os.environ.get('OFFICIAL_SETUP_EXE_SHA256') else '（安装版的没能在编译机上核对）。'),
         f'- 源码：[{args.repo}@{commit[:10]}](https://github.com/{args.repo}/tree/{commit})，许可证 GPL-3.0（`LICENSE.txt`）。'
         f'编译：[Actions 运行 {args.run}](https://github.com/{args.repo}/actions/runs/{os.environ.get("GITHUB_RUN_ID", "")})。',
         '',

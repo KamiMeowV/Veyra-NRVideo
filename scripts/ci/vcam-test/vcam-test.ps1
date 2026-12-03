@@ -1,14 +1,15 @@
 # Virtual camera test build of Veyra 2.2.3 (unofficial): put the test program in
 # place of the official one, put the official one back, or start Veyra with the
 # previous frame picking for comparison. Runs in Windows PowerShell 5.1.
-# Filled in when the patch is packaged: the official and the test program's SHA-256.
+# Filled in when the patch is packaged: the official program's SHA-256 (portable package
+# and installer) and the test program's.
 param(
     [ValidateSet('install', 'restore', 'compare')][string]$Action = 'install',
     [string]$Root = '',
     [switch]$Unattended
 )
 $ErrorActionPreference = 'Stop'
-$officialSha = '@OFFICIAL_SHA@'
+$officialShas = @(@('@OFFICIAL_SHA@', '@OFFICIAL_SETUP_SHA@') | Where-Object { $_ -match '^[0-9a-f]{64}$' })
 $testSha = '@TEST_SHA@'
 $build = '@BUILD@'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path   # <patch>\files
@@ -111,12 +112,13 @@ switch ($Action) {
         if (-not (Wait-Closed $rootDir)) { Done 3 }
         $sha = Get-Sha $exe
         if ($sha -eq $testSha) { Say '已经是这个测试版了，不用再换。'; Done 0 }
-        if ($sha -ne $officialSha) {
+        if ($officialShas -notcontains $sha) {
             Say '你的 veyra_qml_ui.exe 和官方 2.2.3 NVIDIA 版的不一样（可能已经换过别的版本），为安全起见没有替换。'
             Done 2
         }
         New-Item -ItemType Directory -Force -Path $backup | Out-Null
         Set-Content -LiteralPath (Join-Path $backup 'app-folder.txt') -Value $app.Dir -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $backup 'original-sha256.txt') -Value $sha -Encoding UTF8
         foreach ($file in @(Get-ChildItem -LiteralPath $here -File | Where-Object { $_.Name -ne 'vcam-test.ps1' })) {
             $target = Join-Path $app.Dir $file.Name
             $saved = Join-Path $backup $file.Name
@@ -143,7 +145,7 @@ switch ($Action) {
             Done 0
         }
         foreach ($file in @(Get-ChildItem -LiteralPath $backup -File)) {
-            if ($file.Name -eq 'app-folder.txt') { continue }
+            if ($file.Name -eq 'app-folder.txt' -or $file.Name -eq 'original-sha256.txt') { continue }
             if ($file.Name.EndsWith('.added')) {
                 $added = Join-Path $dir $file.Name.Substring(0, $file.Name.Length - 6)
                 if (Test-Path -LiteralPath $added) { Remove-Item -LiteralPath $added -Force }
@@ -151,7 +153,10 @@ switch ($Action) {
             }
             Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $dir $file.Name) -Force
         }
-        if ((Get-Sha (Join-Path $dir 'veyra_qml_ui.exe')) -ne $officialSha) {
+        $expected = $officialShas
+        $original = Join-Path $backup 'original-sha256.txt'
+        if (Test-Path -LiteralPath $original) { $expected = @((Get-Content -LiteralPath $original -Raw).Trim()) }
+        if ($expected -notcontains (Get-Sha (Join-Path $dir 'veyra_qml_ui.exe'))) {
             Say '还原后的主程序和官方 2.2.3 不一致，备份文件夹先留着。'
             Done 2
         }
