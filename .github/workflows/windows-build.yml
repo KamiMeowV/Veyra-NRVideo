@@ -8,6 +8,10 @@ name: Windows build (reproducible)
 # outside pull requests, a signed build-provenance attestation so users can
 # check that a download came from this workflow:
 #   gh attestation verify <zip> -R Likely7/Veyra-NRVideo
+#
+# Branch vcam-display-time-pick (unofficial virtual camera test build): also checks
+# the virtual camera's frame picking, compares the program with the official 2.2.3
+# NVIDIA package and publishes a patch for it as a pre-release (scripts/ci/vcam-test).
 
 on:
   workflow_dispatch:
@@ -143,11 +147,15 @@ jobs:
           python -m pip install --no-deps --only-binary=:all: --target C:\cuda-hdr nvidia-cuda-runtime-cu12==12.8.90
           if (-not (Test-Path C:\cuda-hdr\nvidia\cuda_runtime\include\cuda.h)) { throw 'cuda.h missing' }
 
+      - name: Official 2.2.3 package (virtual camera test build)
+        run: python scripts/ci/vcam-test/vcamtest.py official --out "$env:RUNNER_TEMP\official"
+
       - name: Configure (preset x64-release)
         run: |
           cmake --preset x64-release -B C:\b `
             -DVEYRA_BUILD_QML_UI=ON `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
+            "-DVEYRA_UPDATE_PUBLIC_KEY=$env:OFFICIAL_UPDATE_KEY" `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.9.16).Path)" `
             -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
             -DVEYRA_LIBASS_ROOT=C:/v/installed/x64-windows-static `
@@ -160,6 +168,12 @@ jobs:
           cmake --build C:\b --parallel --target veyra_qml_ui veyra_virtualcam_components
           $shaders = ninja -C C:\b -t targets all | ForEach-Object { ($_ -split ':')[0] } | Where-Object { $_ -match '^veyra_shader_' } | Sort-Object -Unique
           if ($shaders) { cmake --build C:\b --parallel --target @shaders }
+
+      - name: Virtual camera checks (test build)
+        run: |
+          cmake --build C:\b --parallel --target veyra_camera_grid_tests veyra_virtualcam_cadence
+          python scripts/ci/vcam-test/vcamtest.py grid --build C:\b --results C:\vcam\grid.json
+          python scripts/ci/vcam-test/vcamtest.py cadence --build C:\b --out C:\vcam
 
       - name: Stage portable package
         run: |
@@ -230,6 +244,12 @@ jobs:
           Write-Host "veyra_qml_ui.exe  $((Get-FileHash "$stage\veyra_qml_ui.exe").Hash.ToLowerInvariant())"
           "STAGE=$stage" >> $env:GITHUB_ENV
 
+      - name: Virtual camera test patch for the official 2.2.3
+        run: |
+          python scripts/ci/vcam-test/vcamtest.py patch --stage "$env:STAGE" --official-app "$env:OFFICIAL_APP" `
+            --official-root "$env:OFFICIAL_ROOT" --out C:\out\vcam --run "$env:GITHUB_RUN_NUMBER" --commit "$env:GITHUB_SHA" `
+            --repo "$env:GITHUB_REPOSITORY" --repo-root . --grid-results C:\vcam\grid.json --cadence-results C:\vcam\cadence.json
+
       - name: Microsoft Defender scan
         run: |
           $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
@@ -245,10 +265,39 @@ jobs:
             C:\out\*.zip
             C:\out\SHA256SUMS.txt
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: veyra-vcam-test-patch
+          path: C:\out\vcam\
+
       - name: Attest build provenance
         if: github.event_name != 'pull_request'
+        continue-on-error: true
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             C:\out\*.zip
             ${{ env.STAGE }}\veyra_qml_ui.exe
+
+  release:
+    # The virtual camera test patch of this branch, as a pre-release of this fork.
+    needs: build
+    if: github.ref == 'refs/heads/vcam-display-time-pick'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: veyra-vcam-test-patch
+          path: patch
+      - name: Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: vcam-2.2.3-test${{ github.run_number }}
+          TITLE: Veyra 2.2.3 虚拟摄像头测试版 test${{ github.run_number }}（非官方）
+        run: |
+          ls -la patch
+          gh release create "$TAG" patch/*.zip patch/SHA256SUMS.txt patch/checks.json --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --title "$TITLE" --notes-file patch/RELEASE-NOTES.md

@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Virtual camera test build of Veyra 2.2.3 (unofficial), on the Windows CI runner.
+
+  official --out DIR       fetch and check the official 2.2.3 NVIDIA portable package;
+                           its update key, active program folder and program hash go to
+                           GITHUB_ENV (OFFICIAL_*)
+  grid --build DIR         run veyra_camera_grid_tests
+  cadence --build DIR --out DIR
+                           tools/virtual_camera_cadence: a synthetic producer on the camera
+                           queue and grid, read back through the camera module like OBS,
+                           frames picked by display time and (for comparison) by record time
+  patch --stage DIR --out DIR ...
+                           compare the built program with the official one (imports, a start
+                           on this runner), package the patch with its install script, run
+                           that script on a copy of the official layout
+
+Only the program (veyra_qml_ui.exe) is replaced; every other file stays the official one.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+RELEASE = 'https://github.com/Likely7/Veyra-NRVideo/releases/download/v2.2.3/'
+PACKAGE = 'Veyra-2.2.3-NVIDIA-win64-portable.zip'
+PROGRAM = 'veyra_qml_ui.exe'
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def set_env(name, value):
+    print(f'{name}={value}')
+    target = os.environ.get('GITHUB_ENV')
+    if target:
+        with open(target, 'a', encoding='utf-8') as stream:
+            stream.write(f'{name}={value}\n')
+
+
+def is_root(path):
+    return all((path / name).is_file() for name in ('Veyra.exe', 'portable-package.txt', 'current-version.txt'))
+
+
+def app_dir(root):
+    """The folder the launcher starts the program from (include/veyra/base/PortableLayout.h)."""
+    current = (root / 'current-version.txt').read_text(encoding='ascii').split('\n')[0].strip()
+    if current and (root / 'versions' / current / PROGRAM).is_file():
+        return root / 'versions' / current, current
+    if (root / 'app' / PROGRAM).is_file():
+        return root / 'app', current
+    raise RuntimeError(f'no {PROGRAM} under {root}')
+
+
+def find_root(top):
+    for candidate in [top, *sorted(p for p in top.rglob('*') if p.is_dir())]:
+        if is_root(candidate):
+            return candidate
+    raise RuntimeError(f'no portable Veyra root under {top}')
+
+
+# --------------------------------------------------------------------------- official
+def official(args):
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    sums_path, package_path = out / 'SHA256SUMS.txt', out / PACKAGE
+    for name, path in (('SHA256SUMS.txt', sums_path), (PACKAGE, package_path)):
+        for attempt in range(4):
+            try:
+                urllib.request.urlretrieve(RELEASE + name, path)
+                break
+            except OSError as error:
+                if attempt == 3:
+                    raise
+                print(f'retry {name}: {error}')
+                time.sleep(5 * (attempt + 1))
+    expected = None
+    for line in sums_path.read_text(encoding='utf-8-sig').splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[-1].lstrip('*') == PACKAGE:
+            expected = parts[0].lower()
+    actual = sha256(package_path)
+    if expected != actual:
+        raise RuntimeError(f'{PACKAGE}: SHA-256 {actual}, official SHA256SUMS.txt says {expected}')
+    print(f'{PACKAGE} {package_path.stat().st_size} bytes, SHA-256 {actual} (matches the official SHA256SUMS.txt)')
+    extracted = out / 'pkg'
+    with zipfile.ZipFile(package_path) as archive:
+        for member in archive.namelist():
+            target = (extracted / member).resolve()
+            if not str(target).startswith(str(extracted.resolve())):
+                raise RuntimeError(f'unsafe path in package: {member}')
+        archive.extractall(extracted)
+    root = find_root(extracted)
+    folder, version = app_dir(root)
+    trust = json.loads((root / 'portable-update-trust.json').read_text(encoding='utf-8-sig'))
+    key = trust.get('publicKey', '')
+    if not re.fullmatch(r'[0-9a-f]{64}', key) or trust.get('testBuild'):
+        raise RuntimeError(f'unexpected portable-update-trust.json: {trust}')
+    print(f'official root {root}, program folder {folder} (version record {version})')
+    set_env('OFFICIAL_ROOT', root)
+    set_env('OFFICIAL_APP', folder)
+    set_env('OFFICIAL_VERSION', version)
+    set_env('OFFICIAL_UPDATE_KEY', key)
+    set_env('OFFICIAL_EXE_SHA256', sha256(folder / PROGRAM))
+    set_env('OFFICIAL_PACKAGE_SHA256', actual)
+
+
+# --------------------------------------------------------------------------- grid
+def grid(args):
+    found = sorted(Path(args.build).rglob('veyra_camera_grid_tests.exe'))
+    if not found:
+        raise RuntimeError('veyra_camera_grid_tests.exe not built')
+    result = subprocess.run([str(found[0])], capture_output=True, text=True)
+    print(result.stdout + result.stderr)
+    results = Path(args.results)
+    results.parent.mkdir(parents=True, exist_ok=True)
+    lines = [line for line in result.stdout.splitlines() if line.startswith(('PASS', 'FAIL', 'INFO'))]
+    results.write_text(json.dumps({'exit': result.returncode, 'lines': lines}, ensure_ascii=False, indent=1), encoding='utf-8')
+    if result.returncode:
+        raise SystemExit('camera grid tests failed')
+
+
+# --------------------------------------------------------------------------- cadence
+# name, producer arguments after <seconds> <fps> <width> <height>, expected index step
+CASES = [
+    ('even 60, no frame generation', ['1000', '2', '6'], 1),
+    ('2X: real 12 ms early, generated on time; by display time', ['300', '2', '6', '12', '0', 'due'], 1),
+    ('2X: real 4 ms early, generated 8 ms late; by display time', ['300', '2', '6', '4', '8', 'due'], 1),
+    ('2X: real on time, generated 10 ms late; by display time', ['300', '2', '6', '0', '10', 'due'], 1),
+    ('2X: real 12 ms early, generated on time; by record time (as before)', ['300', '2', '6', '12', '0', 'present'], 2),
+]
+WIDTH, HEIGHT = 640, 480
+
+
+def analyse(prefix, seconds):
+    """Frame index steps between consecutive samples the consumer got, after warm-up."""
+    rows = Path(str(prefix) + '.rows').read_bytes()
+    lines = Path(str(prefix) + '.csv').read_text(encoding='utf-8').splitlines()[1:]
+    arrivals = [int(line.split(',')[0]) for line in lines]
+    count = min(len(arrivals), len(rows) // WIDTH)
+    samples = []
+    for i in range(count):
+        index = struct.unpack_from('<Q', rows, i * WIDTH)[0]
+        if index < 1_000_000:  # the camera module's placeholder is not a frame of the producer
+            samples.append((arrivals[i], index))
+    if len(samples) < 60:
+        return {'samples': len(samples), 'error': 'too few frames from the producer'}
+    first, last = samples[0][0], samples[-1][0]
+    window = [s for s in samples if first + 20_000_000 <= s[0] <= last - 10_000_000]
+    steps = {}
+    for (_, a), (_, b) in zip(window, window[1:]):
+        steps[b - a] = steps.get(b - a, 0) + 1
+    span = (window[-1][0] - window[0][0]) / 1e7 if len(window) > 1 else 0
+    return {'samples': len(window), 'fps': round((len(window) - 1) / span, 2) if span else 0,
+            'steps': {str(k): v for k, v in sorted(steps.items())}}
+
+
+def cadence(args):
+    build = Path(args.build)
+    tool = build / 'virtualcam' / 'veyra_virtualcam_cadence.exe'
+    module = build / 'virtualcam' / 'veyra-virtualcam64.dll'
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    report, failed = [], 0
+    for number, (name, extra, step) in enumerate(CASES):
+        env = dict(os.environ, VEYRA_TEST_VIRTUALCAM_NAMESPACE=f'vcam-ci-{os.getpid()}-{number}')
+        producer = subprocess.Popen([str(tool), 'produce', '16', '60', str(WIDTH), str(HEIGHT), *extra],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(1.5)
+        prefix = out / f'case{number}'
+        consumer = subprocess.run([str(tool), 'consume', str(module), '12', '60', str(WIDTH), str(HEIGHT), '0', str(prefix)],
+                                  env=env, capture_output=True, text=True, timeout=120)
+        produced = producer.communicate(timeout=120)[0]
+        print(f'--- {name}\n{produced.strip()}\n{(consumer.stdout + consumer.stderr).strip()}')
+        if consumer.returncode:
+            text = consumer.stdout + consumer.stderr
+            if re.search(r'FAIL (sample grabber|null sink)', text):
+                print('SKIP: this runner has no DirectShow sample grabber; the cadence check needs a desktop Windows')
+                report.append({'case': name, 'skipped': 'no DirectShow sample grabber on the runner'})
+                break
+            raise RuntimeError(f'consumer failed: {text}')
+        result = analyse(prefix, 12)
+        steps = result.get('steps', {})
+        total = sum(steps.values())
+        share = steps.get(str(step), 0) / total if total else 0
+        ok = share >= (0.98 if step == 1 else 0.8) and abs(result.get('fps', 0) - 60 / step) <= 2
+        result.update(case=name, expectedStep=step, share=round(share, 4), ok=ok)
+        report.append(result)
+        print(f'{"PASS" if ok else "FAIL"} {name}: {result}')
+        failed += not ok
+    (out / 'cadence.json').write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding='utf-8')
+    if failed:
+        raise SystemExit(f'{failed} cadence case(s) failed')
+
+
+# --------------------------------------------------------------------------- patch
+def dumpbin(*arguments):
+    result = subprocess.run(['dumpbin', '/nologo', *arguments], capture_output=True, text=True, errors='replace')
+    if result.returncode:
+        raise RuntimeError(f'dumpbin {arguments}: {result.stdout}{result.stderr}')
+    return result.stdout
+
+
+def imports(text):
+    """{dll (lower case): set of names or '#ordinal'} from dumpbin /imports."""
+    table, current = {}, None
+    for line in text.splitlines():
+        header = re.fullmatch(r'\s{4}(\S+\.(?:dll|DLL|exe|EXE|drv|DRV|sys|SYS))', line)
+        if header:
+            current = table.setdefault(header.group(1).lower(), set())
+            continue
+        if current is None:
+            continue
+        entry = re.fullmatch(r'\s+[0-9A-F]+\s+(\S+)', line)
+        ordinal = re.fullmatch(r'\s+Ordinal\s+(\d+)', line)
+        if ordinal:
+            current.add('#' + ordinal.group(1))
+        elif entry and entry.group(1) != 'Characteristics' and not re.fullmatch(r'[0-9A-F]+', entry.group(1)):
+            current.add(entry.group(1))
+        elif 'Summary' in line:
+            current = None
+    return table
+
+
+def exports(text):
+    names = set()
+    for line in text.splitlines():
+        entry = re.match(r'\s+(\d+)\s+[0-9A-F]+\s+(?:[0-9A-F]{8}\s+)?(\S+)', line)
+        if entry:
+            names.add('#' + entry.group(1))
+            names.add(entry.group(2))
+    return names
+
+
+def compare_imports(ours, theirs, folder):
+    """Every function the test program imports from a DLL of the official package exists there."""
+    system = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
+    mine, official_imports = imports(dumpbin('/imports', str(ours))), imports(dumpbin('/imports', str(theirs)))
+    problems, checked = [], 0
+    for dll, names in sorted(mine.items()):
+        local = folder / dll
+        if not local.is_file():
+            if dll.startswith(('api-ms-', 'ext-ms-')) or (system / dll).is_file():
+                continue
+            if dll not in official_imports:
+                problems.append(f'{dll}: not in the official package (the official program does not use it either)')
+            continue
+        missing = sorted(names - exports(dumpbin('/exports', str(local))))
+        checked += len(names)
+        if missing:
+            problems.append(f'{dll}: {len(missing)} missing, e.g. {missing[:3]}')
+    only_ours = sorted(set(mine) - set(official_imports))
+    only_theirs = sorted(set(official_imports) - set(mine))
+    return {'checkedFunctions': checked, 'dlls': len(mine), 'onlyTestProgram': only_ours,
+            'onlyOfficialProgram': only_theirs, 'problems': problems}
+
+
+def file_version(path):
+    command = f"(Get-Item -LiteralPath '{path}').VersionInfo.FileVersionRaw.ToString()"
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-Command', command], capture_output=True, text=True)
+    return tuple(int(part) for part in result.stdout.strip().split('.')) if result.returncode == 0 and result.stdout.strip() else ()
+
+
+def start_for(seconds, program):
+    """Start a program on this runner (no GPU): does it load and keep running?"""
+    process = subprocess.Popen([str(program)], cwd=str(program.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + seconds
+    while time.time() < deadline and process.poll() is None:
+        time.sleep(0.5)
+    code = process.poll()
+    if code is None:
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(process.pid)], capture_output=True)
+        process.wait(timeout=30)
+        return {'running': True, 'after': seconds}
+    return {'running': False, 'exitCode': f'0x{code & 0xFFFFFFFF:08X}'}
+
+
+LOADER_FAILURES = {'0xC0000135', '0xC0000139', '0xC000007B', '0xC0000142'}
+
+
+def cmd_wrapper(action):
+    return ('@echo off\r\n'
+            f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0files\\vcam-test.ps1" -Action {action}\r\n')
+
+
+def run_script(script, action, root):
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script),
+                             '-Action', action, '-Root', str(root), '-Unattended'], capture_output=True, text=True,
+                            encoding='utf-8', errors='replace', timeout=120)
+    return result.returncode, (result.stdout + result.stderr).strip()
+
+
+def patch(args):
+    stage, official_app, official_root = Path(args.stage), Path(args.official_app), Path(args.official_root)
+    ours, theirs = stage / PROGRAM, official_app / PROGRAM
+    out = Path(args.out)
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    checks = {}
+    # Same imports, all present in the official package.
+    checks['imports'] = compare_imports(ours, theirs, official_app)
+    print('imports:', json.dumps(checks['imports'], indent=1))
+    if checks['imports']['problems']:
+        raise SystemExit('the test program needs functions the official package does not have')
+    # The C++ runtime the program was built with must not be newer than the package's.
+    crt = Path(os.environ['VCToolsRedistDir']) / 'x64' / 'Microsoft.VC143.CRT'
+    runtime = []
+    built_with, shipped = file_version(crt / 'msvcp140.dll'), file_version(official_app / 'msvcp140.dll')
+    if not shipped or (built_with and built_with > shipped):
+        runtime = sorted(p for p in crt.glob('*.dll'))
+    checks['runtime'] = {'buildRedist': '.'.join(map(str, built_with)), 'officialPackage': '.'.join(map(str, shipped)),
+                         'includedInPatch': [p.name for p in runtime]}
+    print('runtime:', checks['runtime'])
+    # Start both programs on this runner (no GPU): the test one must load like the official one.
+    trial = Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'vcam-start'
+    shutil.rmtree(trial, ignore_errors=True)
+    shutil.copytree(official_app, trial / 'app')
+    shutil.copy2(ours, trial / 'app' / PROGRAM)
+    for dll in runtime:
+        shutil.copy2(dll, trial / 'app' / dll.name)
+    checks['start'] = {'official': start_for(25, theirs), 'test': start_for(25, trial / 'app' / PROGRAM)}
+    print('start:', checks['start'])
+    shutil.rmtree(trial, ignore_errors=True)
+    # A DLL missing on this runner (no NVIDIA driver) stops both the same way; only a
+    # failure the official program does not have counts.
+    if (checks['start']['test'].get('exitCode') in LOADER_FAILURES
+            and checks['start']['official'].get('exitCode') != checks['start']['test'].get('exitCode')):
+        raise SystemExit('the test program does not load beside the official files')
+    # The patch.
+    build = f'test{args.run}'
+    name = f'Veyra-2.2.3-vcam-{build}'
+    folder = out / name
+    files = folder / 'files'
+    files.mkdir(parents=True)
+    shutil.copy2(ours, files / PROGRAM)
+    for dll in runtime:
+        shutil.copy2(dll, files / dll.name)
+    test_sha, official_sha = sha256(ours), sha256(theirs)
+    script = Path(__file__).with_name('vcam-test.ps1').read_text(encoding='utf-8-sig')
+    script = script.replace('@OFFICIAL_SHA@', official_sha).replace('@TEST_SHA@', test_sha).replace('@BUILD@', build)
+    (files / 'vcam-test.ps1').write_text(script, encoding='utf-8-sig')
+    for label, action in (('替换为测试版', 'install'), ('还原官方版', 'restore'), ('旧做法对照启动', 'compare')):
+        (folder / f'{label}.cmd').write_bytes(cmd_wrapper(action).encode('ascii'))
+    shutil.copy2(Path(args.repo_root) / 'LICENSE', folder / 'LICENSE.txt')
+    # The install script, on a copy of the official layout.
+    layout = Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'vcam-layout'
+    shutil.rmtree(layout, ignore_errors=True)
+    relative = official_app.relative_to(official_root)
+    for item in ('Veyra.exe', 'portable-package.txt', 'current-version.txt'):
+        (layout / item).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(official_root / item, layout / item)
+    (layout / relative).mkdir(parents=True)
+    shutil.copy2(theirs, layout / relative / PROGRAM)
+    for dll in runtime:
+        if (official_app / dll.name).is_file():
+            shutil.copy2(official_app / dll.name, layout / relative / dll.name)
+    installed = layout / relative / PROGRAM
+    steps = []
+    code, text = run_script(files / 'vcam-test.ps1', 'install', layout)
+    steps.append({'action': 'install', 'exit': code, 'testProgramInPlace': sha256(installed) == test_sha,
+                  'backup': (layout / 'vcam-test-backup' / PROGRAM).is_file()})
+    code2, text2 = run_script(files / 'vcam-test.ps1', 'install', layout)
+    steps.append({'action': 'install again', 'exit': code2, 'unchanged': sha256(installed) == test_sha})
+    code3, text3 = run_script(files / 'vcam-test.ps1', 'restore', layout)
+    steps.append({'action': 'restore', 'exit': code3, 'officialBack': sha256(installed) == official_sha,
+                  'backupRemoved': not (layout / 'vcam-test-backup').exists()})
+    print(text, text2, text3, sep='\n')
+    checks['script'] = steps
+    print('script:', steps)
+    shutil.rmtree(layout, ignore_errors=True)
+    good = (steps[0]['exit'] == 0 and steps[0]['testProgramInPlace'] and steps[0]['backup'] and steps[1]['exit'] == 0
+            and steps[1]['unchanged'] and steps[2]['exit'] == 0 and steps[2]['officialBack'] and steps[2]['backupRemoved'])
+    if not good:
+        raise SystemExit('the install script did not install and restore cleanly')
+    # Archive, checksums, notes.
+    archive = out / f'{name}.zip'
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as stream:
+        for path in sorted(folder.rglob('*')):
+            if path.is_file():
+                stream.write(path, path.relative_to(out).as_posix())
+    shutil.rmtree(folder)
+    (out / 'SHA256SUMS.txt').write_text(f'{sha256(archive)}  {archive.name}\n', encoding='utf-8')
+    results = {}
+    for item in (args.grid_results, args.cadence_results):
+        if item and Path(item).is_file():
+            results[Path(item).stem] = json.loads(Path(item).read_text(encoding='utf-8'))
+    notes = release_notes(args, build, archive, test_sha, official_sha, checks, results)
+    (out / 'RELEASE-NOTES.md').write_text(notes, encoding='utf-8')
+    (out / 'checks.json').write_text(json.dumps({'checks': checks, **results}, ensure_ascii=False, indent=1), encoding='utf-8')
+    print(notes)
+
+
+def release_notes(args, build, archive, test_sha, official_sha, checks, results):
+    commit = args.commit
+    grid_lines = [line for line in results.get('grid', {}).get('lines', []) if line.startswith(('PASS', 'FAIL'))]
+    cadence_rows = results.get('cadence', [])
+    start = checks['start']
+    def started(item):
+        return f'运行 {item["after"]} 秒后仍在运行' if item.get('running') else f'退出，代码 {item.get("exitCode")}'
+    lines = [
+        f'# Veyra 2.2.3 虚拟摄像头测试版 {build}（非官方）',
+        '',
+        '基于官方 Veyra 2.2.3（[Likely7/Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo) 标签 `v2.2.3`），只改了虚拟摄像头挑帧。'
+        '补丁只换主程序 `veyra_qml_ui.exe`，其余文件都用你电脑上已有的官方 2.2.3 NVIDIA 版（安装版、便携版都可以）。',
+        '',
+        '## 改了什么',
+        '',
+        '- 虚拟摄像头按每一帧**本该显示的时刻**挑帧、打时间戳。之前按画面交给摄像头的时刻挑：画面提前准备好时（2.2.2 起）真实帧常常比补出来的帧早交出，'
+        '补帧 2X 时两者的间隔一长一短，摄像头可能只拿到一半的帧（Veyra 自己显示 60，摄像头只有 30）。',
+        '- Veyra 日志里每 10 秒一行的虚拟摄像头统计（`[virtual-camera] cadence`）末尾多了几项：`pick=due`、真实帧 / 补帧各取了多少（`real=` `generated=`）、'
+        '交给摄像头的时刻比本该显示的时刻早 / 晚多少（`recordVsDue…`，负数是提前）、因读回忙或没有空槽没取到的帧（`busy=` `noSlot=`）。',
+        '- 设环境变量 `VEYRA_VIRTUALCAM_PICK=present` 就恢复原来的挑法；包里的「旧做法对照启动」就是这样启动的。',
+        '- 没改：摄像头组件（「直播软件兼容组件」不用重装）、补帧、界面、设置。',
+        '',
+        '## 用法',
+        '',
+        f'1. 下载 `{archive.name}`，关掉 Veyra。',
+        '2. 把压缩包解压到 Veyra 的文件夹里（和 `Veyra.exe` 在一起）。装在默认位置的安装版也可以解压到别处，脚本会自己找到。',
+        '3. 双击 **替换为测试版.cmd**。它先核对你的主程序是官方 2.2.3 NVIDIA 版，再替换；原来的文件备份在 `vcam-test-backup` 文件夹。',
+        '4. 照常从 `Veyra.exe` 启动。',
+        '',
+        '换回官方版：关掉 Veyra，双击 **还原官方版.cmd**。想对比原来的挑法：双击 **旧做法对照启动.cmd**（只影响这一次启动）。'
+        '官方出了新版直接用 Veyra 的「检查更新」升级就行，新版会替换掉测试版。',
+        '',
+        '## 编译机上的检查',
+        '',
+    ]
+    lines += [f'- 挑帧单元测试：{line}' for line in grid_lines]
+    for row in cadence_rows:
+        if row.get('skipped'):
+            lines.append(f'- 摄像头节奏模拟：跳过（{row["skipped"]}）')
+        else:
+            lines.append(f'- 摄像头节奏模拟「{row["case"]}」：消费端 {row.get("fps")} 帧/秒，帧序号步长 {row.get("steps")}，'
+                         f'{"符合预期" if row.get("ok") else "不符合预期"}')
+    imports = checks['imports']
+    lines += [
+        f'- 和官方 2.2.3 NVIDIA 便携包核对：测试版主程序用到的 {imports["dlls"]} 个 DLL、{imports["checkedFunctions"]} 个函数，官方包里都有；'
+        f'只有测试版用到的 DLL：{imports["onlyTestProgram"] or "无"}，只有官方版用到的：{imports["onlyOfficialProgram"] or "无"}。',
+        f'- C++ 运行库：编译用 {checks["runtime"]["buildRedist"]}，官方包 {checks["runtime"]["officialPackage"]}，'
+        f'{"补丁里带上了新的运行库" if checks["runtime"]["includedInPatch"] else "补丁里不用带运行库"}。',
+        f'- 在编译机上启动（没有显卡）：官方版{started(start["official"])}，测试版{started(start["test"])}。',
+        '- 替换脚本在官方包的目录结构上试过：替换、再替换一次（不重复）、还原，都正确。',
+        '',
+        '编译机上没有显卡、采集卡和直播软件，实际效果要在你的电脑上看。',
+        '',
+        '## 校验和来源',
+        '',
+        f'- `{archive.name}` 的 SHA-256 见 `SHA256SUMS.txt`。',
+        f'- 测试版主程序 SHA-256 `{test_sha}`；替换前核对的官方主程序 SHA-256 `{official_sha}`。',
+        f'- 源码：[{args.repo}@{commit[:10]}](https://github.com/{args.repo}/tree/{commit})，许可证 GPL-3.0（`LICENSE.txt`）。'
+        f'编译：[Actions 运行 {args.run}](https://github.com/{args.repo}/actions/runs/{os.environ.get("GITHUB_RUN_ID", "")})。',
+        '',
+    ]
+    return '\n'.join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    p = commands.add_parser('official')
+    p.add_argument('--out', required=True)
+    p = commands.add_parser('grid')
+    p.add_argument('--build', required=True)
+    p.add_argument('--results', required=True)
+    p = commands.add_parser('cadence')
+    p.add_argument('--build', required=True)
+    p.add_argument('--out', required=True)
+    p = commands.add_parser('patch')
+    for name in ('stage', 'official-app', 'official-root', 'out', 'run', 'commit', 'repo', 'repo-root'):
+        p.add_argument('--' + name, required=True)
+    p.add_argument('--grid-results')
+    p.add_argument('--cadence-results')
+    args = parser.parse_args()
+    {'official': official, 'grid': grid, 'cadence': cadence, 'patch': patch}[args.command](args)
+
+
+if __name__ == '__main__':
+    main()
