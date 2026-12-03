@@ -14,7 +14,9 @@
                            on this runner), package the patch with its install script, run
                            that script on a copy of the official layout
 
-Only the program (veyra_qml_ui.exe) is replaced; every other file stays the official one.
+The program (veyra_qml_ui.exe) is replaced; a DLL it needs that the official package does
+not have (the official build links it in, or names it differently) comes from this build
+and is added beside it. Every other file stays the official one.
 """
 import argparse
 import hashlib
@@ -277,27 +279,135 @@ def exports(text):
     return names
 
 
-def compare_imports(ours, theirs, folder):
-    """Every function the test program imports from a DLL of the official package exists there."""
+def cache_roots(build):
+    """Install prefixes of the import libraries the build linked (release ones), from CMakeCache.txt:
+    C:/Program Files/OpenSSL/lib/VC/x64/MD/libcrypto.lib -> C:/Program Files/OpenSSL."""
+    cache = Path(build) / 'CMakeCache.txt'
+    roots = []
+    if not cache.is_file():
+        return roots
+    for value in re.findall(r'^[A-Za-z_][^:=\n]*:[A-Z]+=(.*)$', cache.read_text(encoding='utf-8', errors='replace'), re.M):
+        parts, skip = value.split(';'), False
+        for part in parts:
+            if skip:
+                skip = False
+                continue
+            if part in ('debug', 'optimized', 'general'):
+                skip = part == 'debug'
+                continue
+            text = part.replace('\\', '/')
+            if text.lower().endswith('.lib') and '/lib/' in text.lower():
+                root = Path(text[:text.lower().rindex('/lib/')])
+                if root.name.lower() != 'debug' and root not in roots:
+                    roots.append(root)
+    return roots
+
+
+def on_disk(directory, name):
+    """The file `name` in `directory` with its own spelling, or None."""
+    if not directory.is_dir():
+        return None
+    return next((item for item in directory.iterdir() if item.name.lower() == name.lower() and item.is_file()), None)
+
+
+def compare_imports(ours, theirs, folder, candidates):
+    """Every function the test program imports is in the official package or Windows; a DLL
+    the official package does not have is taken from this build (`candidates`, in order: the
+    first one that has every function used) and checked the same way in turn."""
     system = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
     mine, official_imports = imports(dumpbin('/imports', str(ours))), imports(dumpbin('/imports', str(theirs)))
-    problems, checked = [], 0
-    for dll, names in sorted(mine.items()):
-        local = folder / dll
-        if not local.is_file():
-            if dll.startswith(('api-ms-', 'ext-ms-')) or (system / dll).is_file():
+    problems, checked, added = [], 0, {}
+    pending = [(PROGRAM, mine)]
+    while pending:
+        user, table = pending.pop(0)
+        for dll, names in sorted(table.items()):
+            if dll in added:
+                missing = sorted(names - added[dll]['exports'])
+            elif (folder / dll).is_file():
+                missing = sorted(names - exports(dumpbin('/exports', str(folder / dll))))
+            elif dll.startswith(('api-ms-', 'ext-ms-')) or (system / dll).is_file():
                 continue
-            if dll not in official_imports:
-                problems.append(f'{dll}: not in the official package (the official program does not use it either)')
-            continue
-        missing = sorted(names - exports(dumpbin('/exports', str(local))))
-        checked += len(names)
-        if missing:
-            problems.append(f'{dll}: {len(missing)} missing, e.g. {missing[:3]}')
+            elif user == PROGRAM and dll in official_imports:
+                continue  # found the same way as for the official program
+            else:
+                found = None
+                for directory in candidates:
+                    path = on_disk(directory, dll)
+                    if path:
+                        there = exports(dumpbin('/exports', str(path)))
+                        if not names - there:
+                            found = (path, there)
+                            break
+                if not found:
+                    problems.append(f'{dll} (used by {user}): not in the official package, Windows or this build')
+                    continue
+                added[dll] = {'path': found[0], 'exports': found[1]}
+                pending.append((dll, imports(dumpbin('/imports', str(found[0])))))
+                missing = []
+            checked += len(names)
+            if missing:
+                problems.append(f'{dll} (used by {user}): {len(missing)} missing, e.g. {missing[:3]}')
     only_ours = sorted(set(mine) - set(official_imports))
     only_theirs = sorted(set(official_imports) - set(mine))
-    return {'checkedFunctions': checked, 'dlls': len(mine), 'onlyTestProgram': only_ours,
-            'onlyOfficialProgram': only_theirs, 'problems': problems}
+    files = [info['path'] for _, info in sorted(added.items())]
+    return ({'checkedFunctions': checked, 'dlls': len(mine), 'onlyTestProgram': only_ours,
+             'onlyOfficialProgram': only_theirs, 'problems': problems,
+             'addedToPatch': [{'name': path.name, 'from': str(path), 'sha256': sha256(path),
+                               'version': '.'.join(map(str, file_version(path)))} for path in files]}, files)
+
+
+FEATURES = [
+    # (what, how CMakeLists.txt decides it is built, label in the notes)
+    ('PS5 Remote Play', ('on', 'VEYRA_ENABLE_REMOTEPLAY'), 'PS5 远程游玩'),
+    ('Moonlight / Sunshine', ('on', 'VEYRA_ENABLE_MOONLIGHT'), 'Moonlight / Sunshine 串流'),
+    ('Xbox', ('on', 'VEYRA_ENABLE_XBOX'), 'Xbox 串流'),
+    ('NVIDIA VFG', ('has', 'VEYRA_CUDA_DRIVER_INCLUDE_DIR', 'cuda.h'), 'NVIDIA VFG 补帧'),
+    ('RIFE', ('has', 'VEYRA_ORT_DML_ROOT', 'ort/build/native/include/dml_provider_factory.h', 'dml/include/DirectML.h'), 'RIFE 补帧'),
+    ('FSR', ('has', 'VEYRA_FIDELITYFX2_ROOT', 'framegeneration/include/dx12/ffx_api_framegeneration_dx12.h'), 'FSR 补帧 / 超分'),
+    ('XeSS FG', ('has', 'VEYRA_XESS_ROOT', 'inc/xess_fg/xefg_swapchain_d3d12.h'), 'XeSS 补帧'),
+    ('XeSS SR', ('has', 'VEYRA_XESS_ROOT', 'inc/xess/xess_d3d12.h'), 'XeSS 超分'),
+    ('AMD FRC', ('has', 'VEYRA_AMF_SDK_ROOT', 'include/components/FRC.h'), 'AMD FRC'),
+    ('AMD optical flow', ('has', 'VEYRA_FIDELITYFX_ROOT', 'bin/ffx_sdk/ffx_opticalflow_x64.lib'), 'AMD 光流引导'),
+    ('DeckLink native', ('has', 'VEYRA_DECKLINK_SDK_DIR', 'DeckLinkAPI.idl'), 'DeckLink 原生采集（DeckLink 照样能用 DirectShow 方式采集）'),
+    ('Magewell low latency', ('has', 'VEYRA_MAGEWELL_SDK_DIR', 'Include/LibMWCapture/MWCapture.h'), 'Magewell 专用的低延迟采集'),
+]
+
+
+def missing_features(build):
+    """Optional parts this build was configured without (the conditions in CMakeLists.txt)."""
+    cache_file = Path(build) / 'CMakeCache.txt'
+    cache = cache_file.read_text(encoding='utf-8', errors='replace') if cache_file.is_file() else ''
+    def value(name):
+        match = re.search(rf'^{name}:[A-Z]+=(.*)$', cache, re.M)
+        return match.group(1).strip() if match else ''
+    missing = []
+    for feature, rule, label in FEATURES:
+        if rule[0] == 'on':
+            built = value(rule[1]).upper() in ('ON', 'TRUE', '1', 'YES')
+        else:
+            root = value(rule[1])
+            built = bool(root) and all(Path(root, item).is_file() for item in rule[2:])
+        if not built:
+            missing.append({'feature': feature, 'label': label})
+    return missing
+
+
+def license_files(added, stage):
+    """(notice file name, source) for each DLL added to the patch."""
+    out = []
+    for path in added:
+        name = path.name.lower()
+        if name in ('dovi.dll', 'libdovi.dll', 'dolby_vision.dll'):
+            source = stage / 'licenses' / 'LIBDOVI-LICENSE.txt'
+            out.append(('libdovi-LICENSE.txt', source if source.is_file() else None))
+            continue
+        source = None
+        for root in (path.parent, path.parent.parent):
+            source = next((root / item for item in ('LICENSE.txt', 'license.txt', 'LICENSE', 'COPYING') if (root / item).is_file()), None)
+            if source:
+                break
+        out.append((f'{path.stem}-LICENSE.txt', source))
+    return out
 
 
 def file_version(path):
@@ -335,7 +445,7 @@ def run_script(script, action, root):
     return result.returncode, (result.stdout + result.stderr).strip()
 
 
-def try_script(script, root, folder, original_sha, test_sha, runtime):
+def try_script(script, root, folder, original_sha, test_sha, runtime, added):
     """Install, install again, restore on a copy of an official layout."""
     layout = Path(os.environ.get('RUNNER_TEMP', str(root.parent))) / 'vcam-layout'
     shutil.rmtree(layout, ignore_errors=True)
@@ -353,14 +463,16 @@ def try_script(script, root, folder, original_sha, test_sha, runtime):
     code, text = run_script(script, 'install', layout)
     texts.append(text)
     steps.append({'action': 'install', 'exit': code, 'testProgramInPlace': sha256(installed) == test_sha,
-                  'backup': (layout / 'vcam-test-backup' / PROGRAM).is_file()})
+                  'backup': (layout / 'vcam-test-backup' / PROGRAM).is_file(),
+                  'addedInPlace': all((layout / relative / name).is_file() for name in added)})
     code, text = run_script(script, 'install', layout)
     texts.append(text)
     steps.append({'action': 'install again', 'exit': code, 'unchanged': sha256(installed) == test_sha})
     code, text = run_script(script, 'restore', layout)
     texts.append(text)
     steps.append({'action': 'restore', 'exit': code, 'officialBack': sha256(installed) == original_sha,
-                  'backupRemoved': not (layout / 'vcam-test-backup').exists()})
+                  'backupRemoved': not (layout / 'vcam-test-backup').exists(),
+                  'addedRemoved': not any((layout / relative / name).exists() for name in added)})
     print(*texts, sep='\n')
     shutil.rmtree(layout, ignore_errors=True)
     return steps
@@ -373,11 +485,15 @@ def patch(args):
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     checks = {}
-    # Same imports, all present in the official package.
-    checks['imports'] = compare_imports(ours, theirs, official_app)
+    # Every import present in the official package, Windows, or a DLL of this build that
+    # goes into the patch (the stage, then the prefixes of the import libraries linked).
+    candidates = [stage] + [root / 'bin' for root in cache_roots(args.build)]
+    checks['imports'], added = compare_imports(ours, theirs, official_app, candidates)
+    checks['missingFeatures'] = missing_features(args.build)
     print('imports:', json.dumps(checks['imports'], indent=1))
+    print('not in this build:', checks['missingFeatures'])
     if checks['imports']['problems']:
-        raise SystemExit('the test program needs functions the official package does not have')
+        raise SystemExit('the test program needs functions neither the official package nor this build has')
     # The C++ runtime the program was built with must not be newer than the package's.
     crt = Path(os.environ['VCToolsRedistDir']) / 'x64' / 'Microsoft.VC143.CRT'
     runtime = []
@@ -392,7 +508,7 @@ def patch(args):
     shutil.rmtree(trial, ignore_errors=True)
     shutil.copytree(official_app, trial / 'app')
     shutil.copy2(ours, trial / 'app' / PROGRAM)
-    for dll in runtime:
+    for dll in runtime + added:
         shutil.copy2(dll, trial / 'app' / dll.name)
     checks['start'] = {'official': start_for(25, theirs), 'test': start_for(25, trial / 'app' / PROGRAM)}
     print('start:', checks['start'])
@@ -409,7 +525,7 @@ def patch(args):
     files = folder / 'files'
     files.mkdir(parents=True)
     shutil.copy2(ours, files / PROGRAM)
-    for dll in runtime:
+    for dll in runtime + added:
         shutil.copy2(dll, files / dll.name)
     test_sha, official_sha = sha256(ours), sha256(theirs)
     script = Path(__file__).with_name('vcam-test.ps1').read_text(encoding='utf-8-sig')
@@ -420,16 +536,28 @@ def patch(args):
     for label, action in (('替换为测试版', 'install'), ('还原官方版', 'restore'), ('旧做法对照启动', 'compare')):
         (folder / f'{label}.cmd').write_bytes(cmd_wrapper(action).encode('ascii'))
     shutil.copy2(Path(args.repo_root) / 'LICENSE', folder / 'LICENSE.txt')
+    notices = license_files(added, stage)
+    if notices:
+        (folder / 'licenses').mkdir()
+    for notice, source in notices:
+        if source:
+            shutil.copy2(source, folder / 'licenses' / notice)
+        else:
+            (folder / 'licenses' / notice).write_text('See the project this DLL comes from for its license.\n', encoding='utf-8')
+    checks['notices'] = [{'file': notice, 'from': str(source) if source else None} for notice, source in notices]
     # The install script, on copies of the official layouts (portable package, installer).
-    checks['script'] = {'portable': try_script(files / 'vcam-test.ps1', official_root, official_app, official_sha, test_sha, runtime)}
+    added_names = [dll.name for dll in added]
+    checks['script'] = {'portable': try_script(files / 'vcam-test.ps1', official_root, official_app, official_sha, test_sha,
+                                               runtime, added_names)}
     setup_root = Path(os.environ.get('RUNNER_TEMP', str(out.parent))) / 'official' / 'setup-install'
     if os.environ.get('OFFICIAL_SETUP_EXE_SHA256') and is_root(setup_root):
         checks['script']['installer'] = try_script(files / 'vcam-test.ps1', setup_root, app_dir(setup_root)[0],
-                                                   os.environ['OFFICIAL_SETUP_EXE_SHA256'], test_sha, runtime)
+                                                   os.environ['OFFICIAL_SETUP_EXE_SHA256'], test_sha, runtime, added_names)
     print('script:', checks['script'])
     for layout_name, steps in checks['script'].items():
-        good = (steps[0]['exit'] == 0 and steps[0]['testProgramInPlace'] and steps[0]['backup'] and steps[1]['exit'] == 0
-                and steps[1]['unchanged'] and steps[2]['exit'] == 0 and steps[2]['officialBack'] and steps[2]['backupRemoved'])
+        good = (steps[0]['exit'] == 0 and steps[0]['testProgramInPlace'] and steps[0]['backup'] and steps[0]['addedInPlace']
+                and steps[1]['exit'] == 0 and steps[1]['unchanged'] and steps[2]['exit'] == 0 and steps[2]['officialBack']
+                and steps[2]['backupRemoved'] and steps[2]['addedRemoved'])
         if not good:
             raise SystemExit(f'the install script did not install and restore cleanly ({layout_name} layout)')
     # Archive, checksums, notes.
@@ -455,14 +583,32 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
     grid_lines = [line for line in results.get('grid', {}).get('lines', []) if line.startswith(('PASS', 'FAIL'))]
     cadence_rows = results.get('cadence', [])
     start = checks['start']
+    imports = checks['imports']
+    added = [item['name'] for item in imports.get('addedToPatch', [])]
+    missing = [item['label'] for item in checks.get('missingFeatures', [])]
+    vfg = not any(item['feature'] == 'NVIDIA VFG' for item in checks.get('missingFeatures', []))
     def started(item):
         return f'运行 {item["after"]} 秒后仍在运行' if item.get('running') else f'退出，代码 {item.get("exitCode")}'
     lines = [
         f'# Veyra 2.2.3 虚拟摄像头测试版 {build}（非官方）',
         '',
         '基于官方 Veyra 2.2.3（[Likely7/Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo) 标签 `v2.2.3`），只改了虚拟摄像头挑帧。'
-        '补丁只换主程序 `veyra_qml_ui.exe`，其余文件都用你电脑上已有的官方 2.2.3 NVIDIA 版（安装版、便携版都可以）。',
+        '补丁换掉主程序 `veyra_qml_ui.exe`'
+        + (f'，另外放进 {len(added)} 个官方包里没有的库（{"、".join(f"`{name}`" for name in added)}：官方版把它们编进了主程序或换了文件名，'
+           '这里是同一个程序库的单独文件；还原时一起删掉）' if added else '')
+        + '，其余文件都用你电脑上已有的官方 2.2.3 NVIDIA 版（安装版、便携版都可以）。',
         '',
+    ]
+    if missing:
+        lines += [
+            '## 和官方版的差别',
+            '',
+            f'这个测试版由 GitHub Actions 编译，编译机上缺这几项要用的第三方源码或 SDK，测试版里没有：{"、".join(missing)}。'
+            '用到它们时先运行「还原官方版」。'
+            + (f'采集卡（DirectShow）、NVIDIA VFG 补帧和虚拟摄像头都在。' if vfg else '采集卡（DirectShow）和虚拟摄像头都在。'),
+            '',
+        ]
+    lines += [
         '## 改了什么',
         '',
         '- 虚拟摄像头按每一帧**本该显示的时刻**挑帧、打时间戳。之前按画面交给摄像头的时刻挑：画面提前准备好时（2.2.2 起）真实帧常常比补出来的帧早交出，'
@@ -493,14 +639,15 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
             lines.append(f'- 摄像头节奏模拟「{row["case"]}」：消费端 {row.get("fps")} 帧/秒，帧序号步长 {row.get("steps")}，'
                          f'{"符合预期" if row.get("ok") else "不符合预期"}'
                          f'{"（编译机计时不稳，只作参考）" if row.get("informational") else ""}')
-    imports = checks['imports']
     lines += [
-        f'- 和官方 2.2.3 NVIDIA 便携包核对：测试版主程序用到的 {imports["dlls"]} 个 DLL、{imports["checkedFunctions"]} 个函数，官方包里都有；'
-        f'只有测试版用到的 DLL：{imports["onlyTestProgram"] or "无"}，只有官方版用到的：{imports["onlyOfficialProgram"] or "无"}。',
+        f'- 和官方 2.2.3 NVIDIA 便携包核对：测试版主程序用到的 {imports["dlls"]} 个 DLL、{imports["checkedFunctions"]} 个函数，'
+        + (f'除了补丁带上的 {"、".join(added)}（它们自己用到的也核对过）都在官方包或 Windows 里；' if added else '官方包或 Windows 里都有；')
+        + f'只有测试版用到的 DLL：{imports["onlyTestProgram"] or "无"}，只有官方版用到的：{imports["onlyOfficialProgram"] or "无"}。',
         f'- C++ 运行库：编译用 {checks["runtime"]["buildRedist"]}，官方包 {checks["runtime"]["officialPackage"]}，'
         f'{"补丁里带上了新的运行库" if checks["runtime"]["includedInPatch"] else "补丁里不用带运行库"}。',
         f'- 在编译机上启动（没有显卡）：官方版{started(start["official"])}，测试版{started(start["test"])}。',
-        f'- 替换脚本在官方{"便携版和安装版" if "installer" in checks["script"] else "便携版"}的目录结构上试过：替换、再替换一次（不重复）、还原，都正确。',
+        f'- 替换脚本在官方{"便携版和安装版" if "installer" in checks["script"] else "便携版"}的目录结构上试过：替换、再替换一次（不重复）、还原'
+        + ('（带上的库也一起删掉）' if added else '') + '，都正确。',
         '',
         '编译机上没有显卡、采集卡和直播软件，实际效果要在你的电脑上看。',
         '',
@@ -509,6 +656,8 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
         f'- `{archive.name}` 的 SHA-256 见 `SHA256SUMS.txt`。',
         f'- 测试版主程序 SHA-256 `{test_sha}`；替换前核对官方主程序：便携版 `{official_sha}`'
         + (f'，安装版 `{os.environ.get("OFFICIAL_SETUP_EXE_SHA256")}`。' if os.environ.get('OFFICIAL_SETUP_EXE_SHA256') else '（安装版的没能在编译机上核对）。'),
+        *([f'- 补丁带上的库：' + '；'.join(f'`{item["name"]}` {item["version"] or ""} SHA-256 `{item["sha256"]}`' for item in imports['addedToPatch'])
+           + '。各自的许可证在 `licenses` 文件夹。'] if added else []),
         f'- 源码：[{args.repo}@{commit[:10]}](https://github.com/{args.repo}/tree/{commit})，许可证 GPL-3.0（`LICENSE.txt`）。'
         f'编译：[Actions 运行 {args.run}](https://github.com/{args.repo}/actions/runs/{os.environ.get("GITHUB_RUN_ID", "")})。',
         '',
@@ -528,7 +677,7 @@ def main():
     p.add_argument('--build', required=True)
     p.add_argument('--out', required=True)
     p = commands.add_parser('patch')
-    for name in ('stage', 'official-app', 'official-root', 'out', 'run', 'commit', 'repo', 'repo-root'):
+    for name in ('stage', 'build', 'official-app', 'official-root', 'out', 'run', 'commit', 'repo', 'repo-root'):
         p.add_argument('--' + name, required=True)
     p.add_argument('--grid-results')
     p.add_argument('--cadence-results')

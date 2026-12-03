@@ -246,7 +246,7 @@ jobs:
 
       - name: Virtual camera test patch for the official 2.2.3
         run: |
-          python scripts/ci/vcam-test/vcamtest.py patch --stage "$env:STAGE" --official-app "$env:OFFICIAL_APP" `
+          python scripts/ci/vcam-test/vcamtest.py patch --stage "$env:STAGE" --build C:\b --official-app "$env:OFFICIAL_APP" `
             --official-root "$env:OFFICIAL_ROOT" --out C:\out\vcam --run "$env:GITHUB_RUN_NUMBER" --commit "$env:GITHUB_SHA" `
             --repo "$env:GITHUB_REPOSITORY" --repo-root . --grid-results C:\vcam\grid.json --cadence-results C:\vcam\cadence.json
 
