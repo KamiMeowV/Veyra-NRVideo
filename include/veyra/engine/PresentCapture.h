@@ -21,6 +21,10 @@ public:
         bool generated=false;
         uint32_t nativeWidth=0,nativeHeight=0; // Source extent, independent of real-time internal resolution.
         bool highQuality=false;
+        // When this frame is meant to be shown (host 100 ns, the video_queue_now_100ns clock),
+        // 0 if unknown. A frame presented late (a generated one whose generation finished after
+        // its deadline) is recorded at another moment; the virtual camera picks and stamps by this.
+        int64_t due100ns=0;
     };
     virtual ~PresentCapture()=default;
     virtual bool needsFrame() const {return false;}
