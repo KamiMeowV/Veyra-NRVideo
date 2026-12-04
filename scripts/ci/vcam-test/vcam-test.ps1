@@ -1,4 +1,4 @@
-# Virtual camera test build of Veyra @VERSION@ (unofficial): put the test program in
+﻿# Virtual camera test build of Veyra @VERSION@ (unofficial): put the test program in
 # place of the official one, put the official one back, or start Veyra with the
 # previous frame picking for comparison. Runs in Windows PowerShell 5.1.
 # Filled in when the patch is packaged: the official program's SHA-256 (portable package
@@ -174,9 +174,9 @@ switch ($Action) {
     'compare' {
         if ((Get-Sha $exe) -ne $testSha) { Say '现在用的不是这个测试版，先运行「替换为测试版」。'; Done 2 }
         if (-not (Wait-Closed $rootDir)) { Done 3 }
-        $env:VEYRA_VIRTUALCAM_PICK = 'present'
+        $env:VEYRA_VIRTUALCAM_PICK = 'due'
         Start-Process -FilePath (Join-Path $rootDir 'Veyra.exe') -WorkingDirectory $rootDir
-        Say '已用原来的挑帧方式（按交给摄像头的时刻）启动 Veyra，用来对照。下次直接从 Veyra.exe 启动就是新的方式。'
+        Say '已用不加缓冲的方式（按本该显示的时刻挑帧，上一个测试版的做法）启动 Veyra，用来对照。下次直接从 Veyra.exe 启动就是加了缓冲的新方式。'
         Done 0
     }
 }

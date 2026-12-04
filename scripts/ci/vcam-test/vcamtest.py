@@ -162,13 +162,15 @@ def grid(args):
 
 
 # --------------------------------------------------------------------------- cadence
-# name, producer arguments after <seconds> <fps> <width> <height>, expected index step
+# name, producer arguments after <seconds> <fps> <width> <height>, expected index step, gating
 CASES = [
-    ('even 60, no frame generation', ['1000', '2', '6'], 1),
-    ('2X: real on time, generated 6 ms late; by display time', ['300', '2', '6', '0', '6', 'due'], 1),
-    ('2X: real on time, generated 10 ms late; by display time', ['300', '2', '6', '0', '10', 'due'], 1),
-    ('2X: real 4 ms early, generated 8 ms late; by display time', ['300', '2', '6', '4', '8', 'due'], 1),
-    ('2X: real on time, generated 10 ms late; by record time (as before)', ['300', '2', '6', '0', '10', 'present'], 2),
+    ('even 60, no frame generation', ['1000', '2', '6'], 1, True),
+    ('2X: real on time, generated 10 ms late; buffered (the default)', ['300', '2', '6', '0', '10', 'buffer'], 1, True),
+    ('2X: real 4 ms early, generated 8 ms late; buffered (the default)', ['300', '2', '6', '4', '8', 'buffer'], 1, True),
+    ('2X, display times moving +-7 ms; buffered (the default)', ['7000', '2', '6', '0', '6', 'buffer'], 1, True),
+    ('2X, display times moving +-7 ms; by display time without the buffer (previous test build)', ['7000', '2', '6', '0', '6', 'due'], 1, False),
+    ('2X: real on time, generated 10 ms late; by display time without the buffer', ['300', '2', '6', '0', '10', 'due'], 1, True),
+    ('2X: real on time, generated 10 ms late; by record time (official)', ['300', '2', '6', '0', '10', 'present'], 2, False),
 ]
 WIDTH, HEIGHT = 640, 480
 
@@ -203,7 +205,7 @@ def cadence(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     report, failed = [], 0
-    for number, (name, extra, step) in enumerate(CASES):
+    for number, (name, extra, step, gate) in enumerate(CASES):
         env = dict(os.environ, VEYRA_TEST_VIRTUALCAM_NAMESPACE=f'vcam-ci-{os.getpid()}-{number}')
         producer = subprocess.Popen([str(tool), 'produce', '16', '60', str(WIDTH), str(HEIGHT), *extra],
                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -226,11 +228,11 @@ def cadence(args):
         total = sum(steps.values())
         share = steps.get(str(step), 0) / total if total else 0
         ok = share >= (0.98 if step == 1 else 0.8) and abs(result.get('fps', 0) - 60 / step) <= 2
-        result.update(case=name, expectedStep=step, share=round(share, 4), ok=ok)
+        result.update(case=name, expectedStep=step, share=round(share, 4), ok=ok, gating=gate)
         report.append(result)
-        print(f'{"PASS" if ok else "FAIL"} {name}: {result}')
-        # The record-time case only shows the old behaviour; it gates nothing.
-        failed += not ok and 'by record time' not in name
+        print(f'{"PASS" if ok else "FAIL" if gate else "INFO"} {name}: {result}')
+        # The comparison cases only show the older behaviour; they gate nothing.
+        failed += not ok and gate
     # Without an even baseline the runner's own timing is too uneven to judge the rest.
     if report and not report[0].get('skipped') and not report[0].get('ok'):
         print('NOTE: the even 60 fps baseline did not hold on this runner; the cadence results are informational')
@@ -558,7 +560,7 @@ def patch(args):
     script = (script.replace('@OFFICIAL_SHA@', official_sha).replace('@OFFICIAL_SETUP_SHA@', setup_sha)
               .replace('@TEST_SHA@', test_sha).replace('@BUILD@', build).replace('@VERSION@', VERSION))
     (files / 'vcam-test.ps1').write_text(script, encoding='utf-8-sig')
-    for label, action in (('替换为测试版', 'install'), ('还原官方版', 'restore'), ('旧做法对照启动', 'compare')):
+    for label, action in (('替换为测试版', 'install'), ('还原官方版', 'restore'), ('不加缓冲对照启动', 'compare')):
         (folder / f'{label}.cmd').write_bytes(cmd_wrapper(action).encode('ascii'))
     shutil.copy2(Path(args.repo_root) / 'LICENSE', folder / 'LICENSE.txt')
     notices = license_files(added, stage)
@@ -636,7 +638,7 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
     lines = [
         f'# Veyra {VERSION} 虚拟摄像头测试版 {build}（非官方）',
         '',
-        f'基于官方 Veyra {VERSION}（[Likely7/Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo) 标签 `v{VERSION}`），只改了虚拟摄像头挑帧。'
+        f'基于官方 Veyra {VERSION}（[Likely7/Veyra-NRVideo](https://github.com/Likely7/Veyra-NRVideo) 标签 `v{VERSION}`），只改了虚拟摄像头挑帧和时间戳。'
         '补丁换掉主程序 `veyra_qml_ui.exe`'
         + (f'，另外放进 {len(added)} 个官方包里没有的库（{"、".join(f"`{name}`" for name in added)}：官方版把它们编进了主程序或换了文件名，'
            '这里是同一个程序库的单独文件；还原时一起删掉）' if added else '')
@@ -655,14 +657,21 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
     lines += [
         '## 改了什么',
         '',
-        '- 虚拟摄像头按每一帧**本该显示的时刻**挑帧、打时间戳。之前按画面交给摄像头的时刻挑：补出来的帧要等补帧做完才交出，'
-        '显卡忙时会比本该显示的时刻晚将近 10 ms（Veyra 允许它晚这么多、照样显示），补帧 2X 时真实帧和补帧的间隔一长一短，'
-        '摄像头就可能只拿到一半的帧（Veyra 自己显示 60，摄像头只有 30）。',
-        '- Veyra 日志里每 10 秒一行的虚拟摄像头统计（`[virtual-camera] cadence`）末尾多了几项：`pick=due`、真实帧 / 补帧各取了多少（`real=` `generated=`）、'
-        '交给摄像头的时刻比本该显示的时刻晚多少（`recordVsDue…`，正数是晚到）、因读回忙或没有空槽没取到的帧（`busy=` `noSlot=`）。'
-        '`generated=` 后半（看到的补帧）是 0 说明补帧根本没出来，那时摄像头只能拿到真实帧，不是挑帧的问题。',
-        '- 摄像头画面会比原来晚一点（大约等于补帧晚到的那几毫秒，最多 2.5 帧），换来均匀的帧。',
-        '- 设环境变量 `VEYRA_VIRTUALCAM_PICK=present` 就恢复原来的挑法；包里的「旧做法对照启动」就是这样启动的。',
+        '- 虚拟摄像头按每一帧**本该显示的时刻**挑帧（上一个测试版就有）。补出来的帧要等补帧做完才交给摄像头，显卡忙时会比本该显示的时刻晚将近 10 ms；'
+        '按交出的时刻挑，补帧 2X 时摄像头可能只拿到一半的帧（Veyra 自己显示 60，摄像头只有 30）。',
+        '- **新：缓冲。**每一帧的时间戳打在它的格子之后一段固定的时间（摄像头 60 帧时约 28 ms，30 帧约 37 ms），帧总在时间戳之前写进队列，'
+        '摄像头组件的送帧延迟一直停在最低、不再变。之前组件一遇到晚到的帧（补帧晚交出、读回慢）就马上把延迟加上去，600 帧后再一次减回来；'
+        '每变一次，送帧的时刻就整体挪一下，读摄像头的程序那边就是一次重复、一次跳帧。',
+        '- **新：两帧挤进同一格时不再丢一张。**显示时刻抖动、补帧的显示时间线挪相位时，两帧会落进同一格、后一格空着；'
+        '现在后一张放进下一格（最多晚一格），等后面空出来的格子再回到原位，不丢帧也不重复。只有画面真比摄像头帧率多（3X、4X）时照旧丢。',
+        '- 游戏自己少出一帧时那一格仍会重复上一帧：缺的那张画面本来就不存在，缓冲只能挪、不能补。',
+        '- 代价：摄像头画面比上一个测试版再晚约一帧（60 帧时十几毫秒），之后固定不变。',
+        '- Veyra 日志里每 10 秒一行的虚拟摄像头统计（`[virtual-camera] cadence`）：`pick=buffer`，末尾多了 `bufferMs=`（缓冲多少毫秒）、'
+        '`movedLater=`（放进下一格的帧）、`pointTaken=`（格子被占、只好丢掉的帧）、`emptyPoints=`（没有帧、读摄像头的程序那边会重复上一帧的格子）。'
+        '其余几项和上一个测试版一样：真实帧 / 补帧各取了多少（`real=` `generated=`）、交给摄像头的时刻比本该显示的时刻晚多少（`recordVsDue…`）、'
+        '因读回忙或没有空槽没取到的帧（`busy=` `noSlot=`）。',
+        '- 环境变量 `VEYRA_VIRTUALCAM_PICK=due` 是上一个测试版的做法（不加缓冲），`=present` 是官方原来的挑法；'
+        '`VEYRA_VIRTUALCAM_BUFFER_MS=<0–100>` 改缓冲的毫秒数。包里的「不加缓冲对照启动」就是用 `due` 启动的。',
         '- 没改：摄像头组件（「直播软件兼容组件」不用重装）、补帧、界面、设置。',
         '',
         '## 用法',
@@ -672,7 +681,7 @@ def release_notes(args, build, archive, test_sha, official_sha, checks, results)
         f'3. 双击 **替换为测试版.cmd**。它先核对你的主程序是官方 {VERSION} NVIDIA 版，再替换；原来的文件备份在 `vcam-test-backup` 文件夹。',
         '4. 照常从 `Veyra.exe` 启动。',
         '',
-        '换回官方版：关掉 Veyra，双击 **还原官方版.cmd**。想对比原来的挑法：双击 **旧做法对照启动.cmd**（只影响这一次启动）。'
+        '换回官方版：关掉 Veyra，双击 **还原官方版.cmd**。想对比不加缓冲的做法（上一个测试版）：双击 **不加缓冲对照启动.cmd**（只影响这一次启动）。'
         'Veyra 提示有新版时，想继续用测试版就先别更新：更新会换掉测试版（不想用了直接更新也行）。',
         '',
         '## 编译机上的检查',
