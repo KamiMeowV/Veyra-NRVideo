@@ -10,7 +10,7 @@
 //       <out-prefix>.csv (arrival 100 ns, sample start 100 ns, frame bytes) and
 //       <out-prefix>.rows (Y row `row` of every sample) for the analysis script.
 //   produce <seconds> <presented fps> <width> <height> <jitter us> <delay ms min> <delay ms max>
-//           [<real early ms> <generated late ms> <pick: due|present>]
+//           [<real early ms> <generated late ms> <pick: buffer|due|present>]
 //       A synthetic producer on the product's queue and grid (CameraGrid.h):
 //       presents at the given rate with timing jitter, readbacks land after a random
 //       delay, frames are published in order. Each picture holds a bar moving 2 px
@@ -19,8 +19,11 @@
 //       With the last three (2026-12-03): every other frame is generated (2X), a real
 //       frame is recorded `real early` before it is shown, a generated one `generated
 //       late` after (presented once frame generation finishes, within the late-frame
-//       grace); the grid picks by when each is shown (due, as VirtualCamera does now)
-//       or when it is recorded (present).
+//       grace); the grid picks by when each is shown (due, 2026-12-03) or when it is
+//       recorded (present, before). buffer (2026-12-04, VirtualCamera's default): by when
+//       each is shown, a frame whose grid point is taken one point later while the rhythm
+//       matches the camera's, stamps CameraGrid::bufferDelay after the point. The jitter
+//       moves when frames are shown (their display times).
 #include <windows.h>
 #include <dshow.h>
 #include <wrl/client.h>
@@ -183,8 +186,9 @@ static int consume(const std::wstring& source,unsigned seconds,unsigned fps,unsi
     }
     receiver->Release();return 0;
 }
+enum class Pick {Present,Due,Buffer};
 static int produce(unsigned seconds,double presented,unsigned width,unsigned height,unsigned jitterUs,double delayMin,double delayMax,
-                   double realEarlyMs=0,double generatedLateMs=0,bool byDue=false){
+                   double realEarlyMs=0,double generatedLateMs=0,Pick pick=Pick::Present){
     auto* queue=video_queue_create(width,height,166667);if(!queue)return failure("queue",E_FAIL);
     std::vector<uint8_t> y(size_t(width)*height,32),uv(size_t(width)*height/2,128);
     uint8_t* planes[]={y.data(),uv.data()};uint32_t pitches[]={width,width};
@@ -221,7 +225,10 @@ static int produce(unsigned seconds,double presented,unsigned width,unsigned hei
         }
         waitUntil(record);
         const uint64_t asked=video_queue_consumer_interval(queue);
-        const int64_t stamp=grid.take(byDue?int64_t(present):int64_t(video_queue_now_100ns()),int64_t(asked?asked:166667));
+        const int64_t interval=int64_t(asked?asked:166667);
+        const bool later=pick==Pick::Buffer&&grid.matched(interval);
+        const int64_t point=grid.take(pick!=Pick::Present?int64_t(present):int64_t(video_queue_now_100ns()),interval,later);
+        const int64_t stamp=point<0?point:point+(pick==Pick::Buffer?veyra::engine::CameraGrid::bufferDelay(interval):0);
         if(stamp>=0){
             ++taken;
             // In order: a readback never lands before the previous one.
@@ -232,7 +239,7 @@ static int produce(unsigned seconds,double presented,unsigned width,unsigned hei
     }
     std::printf("PRODUCED presented=%llu taken=%llu written=%llu fps=%.2f jitterUs=%u delayMs=%.1f..%.1f realEarlyMs=%.1f generatedLateMs=%.1f pick=%s\n",
         (unsigned long long)index,(unsigned long long)taken,(unsigned long long)written,presented,jitterUs,delayMin,delayMax,
-        realEarlyMs,generatedLateMs,byDue?"due":"present");
+        realEarlyMs,generatedLateMs,pick==Pick::Buffer?"buffer":pick==Pick::Due?"due":"present");
     Sleep(1500);video_queue_close(queue);if(timer)CloseHandle(timer);return 0;
 }
 int wmain(int argc,wchar_t** argv){
@@ -244,9 +251,10 @@ int wmain(int argc,wchar_t** argv){
         result=produce(unsigned(_wtoi(argv[2])),_wtof(argv[3]),unsigned(_wtoi(argv[4])),unsigned(_wtoi(argv[5])),unsigned(_wtoi(argv[6])),_wtof(argv[7]),_wtof(argv[8]));
     else if(argc==12&&std::wstring(argv[1])==L"produce")
         result=produce(unsigned(_wtoi(argv[2])),_wtof(argv[3]),unsigned(_wtoi(argv[4])),unsigned(_wtoi(argv[5])),unsigned(_wtoi(argv[6])),_wtof(argv[7]),_wtof(argv[8]),
-                       _wtof(argv[9]),_wtof(argv[10]),std::wstring(argv[11])==L"due");
+                       _wtof(argv[9]),_wtof(argv[10]),
+                       std::wstring(argv[11])==L"buffer"?Pick::Buffer:std::wstring(argv[11])==L"due"?Pick::Due:Pick::Present);
     else if(argc==3&&std::wstring(argv[1])==L"reopen-paused")
         result=consume(argv[2],0,60,640,360,0,L"",true);
-    else std::fprintf(stderr,"usage: consume <dll|registered> <seconds> <fps> <width> <height> <row> <out-prefix> | produce <seconds> <fps> <width> <height> <jitter us> <delay ms min> <delay ms max> [<real early ms> <generated late ms> <due|present>] | reopen-paused <dll>\n");
+    else std::fprintf(stderr,"usage: consume <dll|registered> <seconds> <fps> <width> <height> <row> <out-prefix> | produce <seconds> <fps> <width> <height> <jitter us> <delay ms min> <delay ms max> [<real early ms> <generated late ms> <buffer|due|present>] | reopen-paused <dll>\n");
     CoUninitialize();return result;
 }

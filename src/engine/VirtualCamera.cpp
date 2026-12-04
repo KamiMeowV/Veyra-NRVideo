@@ -30,10 +30,33 @@ int64_t clock100ns(){return int64_t(video_queue_now_100ns());}
 // recorded when it is presented at its deadline; a generated one only once frame generation
 // has finished, which can be several ms after its deadline. By record time a real frame and
 // its generated neighbour can then sit unevenly, and the grid keeps one of each pair: half the
-// presented rate. VEYRA_VIRTUALCAM_PICK=present restores picking by record time, for comparison.
-bool pickByDue(){
-    static const bool due=[]{wchar_t value[16]{};return !(GetEnvironmentVariableW(L"VEYRA_VIRTUALCAM_PICK",value,16)&&_wcsicmp(value,L"present")==0);}();
-    return due;
+// presented rate.
+// Buffered (2026-12-04, the default): picked by display time, a frame whose grid point is taken
+// goes one point later while the presented rhythm matches the camera's (CameraGrid::take), and
+// every frame is stamped bufferDelay after its point. Frames then reach the queue before their
+// stamps, so the camera module's delay stays at its floor: it used to rise at once whenever a
+// frame came late (a generated one shown late, a slow readback) and come down 600 frames later
+// in one step, and each change moved the instant frames leave by up to a frame, a repeat or a
+// skip at the consumer. Costs about one camera interval more delay than picking by display time
+// alone. VEYRA_VIRTUALCAM_PICK=due picks by display time without the buffer (2026-12-03),
+// =present by record time (before), for comparison; VEYRA_VIRTUALCAM_BUFFER_MS=<0-100> sets the
+// buffered delay.
+enum class Pick {Buffer,Due,Present};
+Pick pickMode(){
+    static const Pick mode=[]{wchar_t value[16]{};
+        if(!GetEnvironmentVariableW(L"VEYRA_VIRTUALCAM_PICK",value,16))return Pick::Buffer;
+        if(_wcsicmp(value,L"present")==0)return Pick::Present;
+        if(_wcsicmp(value,L"due")==0)return Pick::Due;
+        return Pick::Buffer;}();
+    return mode;
+}
+const char* pickName(){return pickMode()==Pick::Buffer?"buffer":pickMode()==Pick::Due?"due":"present";}
+bool pickByDue(){return pickMode()!=Pick::Present;}
+int64_t bufferDelay(int64_t interval){
+    static const int ms=[]{wchar_t value[16]{};if(!GetEnvironmentVariableW(L"VEYRA_VIRTUALCAM_BUFFER_MS",value,16))return -1;
+        const int v=_wtoi(value);return v>=0&&v<=100?v:-1;}();
+    if(pickMode()!=Pick::Buffer)return 0;
+    return ms>=0?int64_t(ms)*10000:CameraGrid::bufferDelay(interval);
 }
 std::filesystem::path modules(){
     wchar_t path[32768]{};
@@ -192,11 +215,14 @@ struct VirtualCamera::State {
         if(now-cadenceStart<100000000)return;
         const double seconds=double(now-cadenceStart)/1e7;const auto asked=consumerInterval.load();
         log::info("virtual-camera",std::format("cadence presented={:.1f}fps taken={:.1f}fps cameraInterval={:.2f}ms consumerFps={} presentJitterRms={:.2f}ms max={:.2f}ms frames={} dropped={}"
-            " pick={} real={}/{} generated={}/{} withDue={} recordVsDueAvg={:.2f}ms recordVsDueMin={:.2f}ms recordVsDueMax={:.2f}ms dueJitterRms={:.2f}ms busy={} noSlot={}",
+            " pick={} real={}/{} generated={}/{} withDue={} recordVsDueAvg={:.2f}ms recordVsDueMin={:.2f}ms recordVsDueMax={:.2f}ms dueJitterRms={:.2f}ms busy={} noSlot={}"
+            " bufferMs={:.1f} movedLater={} pointTaken={} emptyPoints={}",
             double(cadencePresented)/seconds,double(cadenceTaken)/seconds,double(interval)/1e4,asked?(10000000+asked/2)/asked:0,
             cadencePresented>1?std::sqrt(cadenceDevSq/double(cadencePresented-1)):0.0,cadenceDevMax,frames.load(),dropped.load(),
-            pickByDue()?"due":"present",kindTaken[0],kindSeen[0],kindTaken[1],kindSeen[1],dueSeen,
-            dueSeen?leadSum/double(dueSeen):0.0,leadMin,leadMax,dueSeen>1?std::sqrt(dueDevSq/double(dueSeen-1)):0.0,busy,noSlot));
+            pickName(),kindTaken[0],kindSeen[0],kindTaken[1],kindSeen[1],dueSeen,
+            dueSeen?leadSum/double(dueSeen):0.0,leadMin,leadMax,dueSeen>1?std::sqrt(dueDevSq/double(dueSeen-1)):0.0,busy,noSlot,
+            double(bufferDelay(interval))/1e4,grid.movedLater,grid.pointTaken,grid.emptyPoints));
+        grid.movedLater=grid.pointTaken=grid.emptyPoints=0;
         cadenceStart=now;cadencePresented=cadenceTaken=0;cadenceDevSq=cadenceDevMax=0;
         kindSeen[0]=kindSeen[1]=kindTaken[0]=kindTaken[1]=dueSeen=busy=noSlot=0;leadSum=leadMin=leadMax=dueDevSq=0;
     }
@@ -406,8 +432,9 @@ bool VirtualCamera::start(uint32_t rate,std::wstring& error){
     }
     {std::lock_guard text(s.textMutex);s.error.clear();}
     s.ownership=owner;s.installed=true;s.failed=false;s.fps=rate;s.frames=s.dropped=0;s.consumerInterval=0;++s.epoch;s.armed=true;
-    SetEvent(s.wake);log::info("virtual-camera",std::format("enabled fpsCap={} registration={} videoOnly=1 pick={}",rate,
-        s.systemInstalled.load()?(s.systemOutdated.load()?"machine-outdated+current-user":"machine"):"current-user",pickByDue()?"due":"present"));return true;
+    SetEvent(s.wake);log::info("virtual-camera",std::format("enabled fpsCap={} registration={} videoOnly=1 pick={} bufferMsAt60={:.1f}",rate,
+        s.systemInstalled.load()?(s.systemOutdated.load()?"machine-outdated+current-user":"machine"):"current-user",pickName(),
+        double(bufferDelay(10000000/60))/1e4));return true;
 }
 void VirtualCamera::stop(){
     auto& s=*state_;
@@ -458,14 +485,17 @@ bool VirtualCamera::record(ID3D12GraphicsCommandList* list,const Frame& frame){
     if(cap)interval=std::max<int64_t>(interval,10000000/cap);
     if(const auto epoch=s.epoch.load();s.gridEpoch!=epoch){s.grid.reset();s.gridEpoch=epoch;s.cadenceStart=s.cadencePrev=s.duePrev=0;}
     // By when the frame is meant to be shown (pickByDue); the record time when that is unknown.
-    const int64_t now=clock100ns(),at=pickByDue()&&frame.due100ns>0?frame.due100ns:now,stamp=s.grid.take(at,interval);
+    // Buffered (the default): one point later rather than dropped, stamped bufferDelay after it.
+    const int64_t now=clock100ns(),at=pickByDue()&&frame.due100ns>0?frame.due100ns:now;
+    const bool later=pickMode()==Pick::Buffer&&frame.due100ns>0&&s.grid.matched(interval);
+    const int64_t point=s.grid.take(at,interval,later),stamp=point<0?point:point+bufferDelay(interval);
     s.presentedInterval=s.grid.period;
     s.noteCadence(now,frame.due100ns,stamp>=0,frame.generated,interval);
     // Test only: every frame the camera saw (VEYRA_TEST_VIRTUALCAM_TRACE=<csv file>).
     static FILE* trace=[]{wchar_t path[1024]{};FILE* f=nullptr;
-        if(GetEnvironmentVariableW(L"VEYRA_TEST_VIRTUALCAM_TRACE",path,1024)&&_wfopen_s(&f,path,L"w")==0&&f)std::fputs("now100ns,stamp100ns,interval100ns,generated,due100ns\n",f);
+        if(GetEnvironmentVariableW(L"VEYRA_TEST_VIRTUALCAM_TRACE",path,1024)&&_wfopen_s(&f,path,L"w")==0&&f)std::fputs("now100ns,stamp100ns,interval100ns,generated,due100ns,point100ns\n",f);
         return f;}();
-    if(trace)std::fprintf(trace,"%lld,%lld,%lld,%d,%lld\n",(long long)now,(long long)stamp,(long long)interval,int(frame.generated),(long long)frame.due100ns);
+    if(trace)std::fprintf(trace,"%lld,%lld,%lld,%d,%lld,%lld\n",(long long)now,(long long)stamp,(long long)interval,int(frame.generated),(long long)frame.due100ns,(long long)point);
     if(stamp<0)return false;
     std::unique_lock lock(s.groupMutex,std::try_to_lock);
     if(!lock){++s.dropped;++s.busy;return false;}
