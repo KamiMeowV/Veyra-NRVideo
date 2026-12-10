@@ -25,6 +25,14 @@ public:
         // and the frame's scheduled scanout/deadline. Consumers that stamp on a
         // presentation grid add this offset so early flips do not distort cadence.
         int64_t pacingOffset100ns=0;
+        // The frame was display locked (pacingOffset100ns is the advance to its refresh).
+        bool pacingLocked=false;
+        // A live capture frame presented without the display lock (VRR, sync not
+        // automatic, a custom output rate, the lock not settled): when the timeline
+        // meant it to be shown (timeline.deadline, QueryPerformanceCounter 100 ns);
+        // 0 when unknown. A generated frame can be presented up to the late-frame
+        // grace after it.
+        int64_t due100ns=0;
     };
     virtual ~PresentCapture()=default;
     // true: must present even on a static/paused frame (e.g. screenshot or

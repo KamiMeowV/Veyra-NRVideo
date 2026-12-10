@@ -230,6 +230,12 @@ target_link_libraries(veyra_screen_text_tests PRIVATE veyra_base)
 add_executable(veyra_caption_presenter_tests tests/unit/CaptionPresenterTests.cpp)
 target_compile_features(veyra_caption_presenter_tests PRIVATE cxx_std_20)
 
+# Which presented frames the virtual camera takes, by display or record time
+# (include/veyra/engine/CameraGrid.h, src/engine/VirtualCamera.cpp). No GPU.
+add_executable(veyra_camera_grid_tests tests/unit/CameraGridTests.cpp)
+target_compile_features(veyra_camera_grid_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_camera_grid_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
 add_executable(veyra_export_timeline_tests tests/unit/ExportTimelineTests.cpp)
 target_compile_features(veyra_export_timeline_tests PRIVATE cxx_std_20)
 target_link_libraries(veyra_export_timeline_tests PRIVATE veyra_base)

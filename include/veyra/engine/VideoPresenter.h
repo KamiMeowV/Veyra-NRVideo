@@ -111,6 +111,9 @@ public:
     void endReflex(uint64_t id){reflex_.renderEnd(id);}
     void cancelReflexInput(){if(reflexInputFrame_)reflex_.mark(reflexInputFrame_,1);reflexInputFrame_=0;}
     void reflexFrame(uint64_t id){reflexFrame_=id;}
+    // When the next present()'s frame is meant to be shown, for the virtual camera
+    // (PresentCapture::Frame::due100ns); set just before present(), used once.
+    void cameraDue(int64_t due100ns){cameraDue100ns_=due100ns;}
     // True while XeSS owns Present: the low-latency queue and the output
     // cap cannot reach provider-generated frames, so the UI greys them out.
     bool providerOwnedPresentation()const{return providerOwnedPresentation_;}
@@ -207,6 +210,7 @@ private:
     gfx::ReflexSession reflex_;
     uint64_t reflexFrame_=0,reflexInputFrame_=0,generation_=0;
     int64_t lastPresentCallHost100ns_=0;
+    int64_t cameraDue100ns_=0;
     int displayCompositionMode_=-1;
     double displayScanoutP95Ms_=-1;
     double displayedFps_=-1.0;
