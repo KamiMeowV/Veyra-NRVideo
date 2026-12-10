@@ -443,6 +443,7 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
             // P1: the blit is already on the GPU; only the flip is left.
             const auto p=prepared_;prepared_.valid=false;++preblitFlips_;
             reflexFrame_=0;   // the prepared frame keeps the id it was blitted with
+            cameraDue100ns_=0;
             const auto flipStart=std::chrono::steady_clock::now();
             diagnostics::PresentCallTrace::mark("Prepared.dispatch flip");
             return finishPresent(ctx,presentationRing_,flipStart,presentationRing_.cpuWaitMilliseconds(),false,flipStart,flipStart,
@@ -473,6 +474,7 @@ bool VideoPresenter::presentImpl(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRi
     diagnostics::PresentCallTrace::mark("VideoPresenter.inline entry");
     const PreviewView requestedView=view;
     const auto reflexFrame=reflexFrame_;reflexFrame_=0;
+    const auto cameraDue=cameraDue100ns_;cameraDue100ns_=0;
     auto& ring=presentationQueue_?presentationRing_:sharedRing;
     auto* fence=presentationFence_?presentationFence_.Get():ctx.fence();
     if(!prepareOnly)xessFailed_=false;
@@ -1070,6 +1072,8 @@ bool VideoPresenter::presentImpl(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRi
         const uint32_t preferredHeight=graph.usesPreviewDisplayResolution()?graph.workHeight():graph.sourceHeight();
         PresentCapture::Frame captureFrame{source,graph.outputFormat(),graph.workWidth(),graph.workHeight(),hdrMode,graph.outputDitherStep(),generated,preferredWidth,preferredHeight,graph.highQualityPresentation()};
         captureFrame.pacingOffset100ns=displaySlotOffset100ns.value_or(0);
+        captureFrame.pacingLocked=displaySlotOffset100ns.has_value();
+        captureFrame.due100ns=cameraDue;
         if(capture_)captureRecorded=capture_->record(list,captureFrame);
         if(contentTap){
             // A new blit replaces any prepared frame that did not flip.

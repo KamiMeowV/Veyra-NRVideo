@@ -6458,6 +6458,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                             diagnostics::PresentCallTrace::mark("Engine.preparePresenter");
                             const auto displayView=previewView();
                             diagnostics::PresentCallTrace::mark("Engine.previewView mutex");
+                            // Without the display lock the virtual camera picks this paced capture frame by when the
+                            // timeline meant it to be shown (VirtualCamera.cpp, pickByDue): a generated frame is presented
+                            // only once frame generation finishes, up to the late-frame grace after its deadline.
+                            presenter->cameraDue(!lockDecision&&isCapture&&timeline.paced()?timeline.deadline(item.pts100ns):0);
                             const bool presentOk=presenter->present(ctx,ring,*graph,item.lease->slot,generated,item.lease->referencesValid,comparisonMode_,comparisonBase_,comparisonSplit_,item.identity,displayView,item.pts100ns,false,lockPacingOffset100ns);
                             const auto presentEndHost=host100ns();
                             diagnostics::PresentCallTrace::mark("Engine.presenter return");
